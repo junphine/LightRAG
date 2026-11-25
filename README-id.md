@@ -7,8 +7,9 @@
 # 🚀 LightRAG: Retrieval-Augmented Generation yang Sederhana dan Cepat
 
 <div align="center">
-    <a href="https://trendshift.io/repositories/13043" target="_blank"><img src="https://trendshift.io/api/badge/repositories/13043" alt="HKUDS%2FLightRAG | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
+<a href="https://www.star-history.com/hkuds/lightrag"><picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=HKUDS/LightRAG&amp;type=trending&amp;theme=dark"><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=HKUDS/LightRAG&amp;type=trending"><img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=HKUDS/LightRAG&amp;type=trending" height="55"></picture></a>&#32;<a href="https://trendshift.io/repositories/13043" target="_blank"><img src="https://trendshift.io/api/badge/repositories/13043" alt="HKUDS/LightRAG | Trendshift" height="55"></a>&#32;<a href="https://www.star-history.com/hkuds/lightrag"><picture><source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=HKUDS/LightRAG&amp;type=rank&amp;theme=dark"><source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=HKUDS/LightRAG&amp;type=rank"><img alt="Star History Rank" src="https://api.star-history.com/badge?repo=HKUDS/LightRAG&amp;type=rank" height="55"></picture></a>
 </div>
+
 <p>
 </p>
 <div align="center">
@@ -45,9 +46,12 @@
 
 </div>
 
-<div align="center" style="margin: 30px 0;">
-  <img src="https://user-images.githubusercontent.com/74038190/212284100-561aa473-3905-4a80-b561-0d28506553ee.gif" width="800">
-</div>
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/stargazers/stargazer-affiliations.png">
+    <img src="assets/stargazers/stargazer-affiliations.gif" width="900" alt="Organisasi pilihan dari 304 organisasi yang teridentifikasi dari afiliasi yang dilaporkan sendiri oleh para pemberi bintang LightRAG di GitHub pada 23 November 2026. Bintang bersifat pribadi.">
+  </picture>
+</p>
 
 <div align="center" style="margin: 30px 0;">
     <img src="./README.assets/b2aaf634151b4706892693ffb43d9093.png" width="800" alt="LightRAG Diagram">
@@ -55,31 +59,10 @@
 
 ---
 
-<div align="center">
-  <table>
-    <tr>
-      <td style="vertical-align: middle;">
-        <img src="./assets/LiteWrite.png"
-             width="56"
-             height="56"
-             alt="LiteWrite"
-             style="border-radius: 12px;" />
-      </td>
-      <td style="vertical-align: middle; padding-left: 12px;">
-        <a href="https://litewrite.ai">
-          <img src="https://img.shields.io/badge/🚀%20LiteWrite-AI%20Native%20LaTeX%20Editor-ff6b6b?style=for-the-badge&logoColor=white&labelColor=1a1a2e">
-        </a>
-      </td>
-    </tr>
-  </table>
-</div>
-
----
-
 ## 🎉 Berita
 - [2026.07]🎯[Fitur Baru]: Menambahkan fitur pengenalan **Smart Heading** untuk dokumen Word.
 - [2026.05]🎯[Fitur Baru]: **Menggabungkan RagAnything ke dalam LightRAG**🎉. Parsing dan ekstraksi konten multimodal melalui layanan **MinerU / Docling**.
-- [2026.05]🎯[Fitur Baru]: Memperkenalkan empat strategi text chunking yang dapat dipilih: `Fix`, `Recursive`, `Vector`, dan `Paragraph`.
+- [2026.05]🎯[Fitur Baru]: Memperkenalkan strategi text chunking yang dapat dipilih: `Fix`, `Recursive`, `Vector`, `Paragraph`, dan `C` kustom.
 - [2026.05]🎯[Fitur Baru]: Dukungan **konfigurasi LLM khusus per role**, dengan 4 role berbeda: EXTRACT, QUERY, KEYWORDS, dan VLM, masing-masing dengan pengaturan LLM independen.
 - [2026.03]🎯[Fitur Baru]: Mengintegrasikan **OpenSearch** sebagai unified storage backend, dengan dukungan lengkap untuk keempat jenis storage LightRAG.
 - [2026.03]🎯[Fitur Baru]: Memperkenalkan setup wizard. Mendukung deployment lokal untuk embedding, reranking, dan storage backend melalui Docker.
@@ -122,7 +105,7 @@
 > **📦 Deployment Offline**: Untuk environment offline atau air-gapped, lihat [Panduan Deployment Offline](./docs/OfflineDeployment.md) untuk petunjuk menginstal semua dependency dan file cache sebelumnya.
 
 > [!WARNING]
-> **Amankan server sebelum menjalankannya di jaringan bersama.** `lightrag-server` secara default mendengarkan di semua interface (`HOST=0.0.0.0`) dan autentikasinya nonaktif, sehingga di cloud host setiap endpoint terbuka untuk publik — dan siapa pun dapat menghabiskan kuota LLM Anda. Sebelum start pertama, pilih salah satu: bind ke alamat privat di `.env` (`HOST=127.0.0.1`, atau alamat VPN / tunnel), atau konfigurasikan autentikasi: `LIGHTRAG_API_KEY`, atau `AUTH_ACCOUNTS` bersama `TOKEN_SECRET` (buat dengan `openssl rand -hex 32`). Route `/api/*` yang kompatibel dengan Ollama tetap terbuka secara default demi kompatibilitas klien; set `WHITELIST_PATHS=/health` agar route tersebut juga memerlukan autentikasi. Ini berlaku untuk semua metode instalasi di bawah.
+> **Amankan server sebelum menjalankannya di jaringan bersama.** `lightrag-server` secara default mendengarkan di semua interface (`HOST=0.0.0.0`) dan autentikasinya nonaktif, sehingga di cloud host setiap endpoint terbuka untuk publik — dan siapa pun dapat menghabiskan kuota LLM Anda. Sebelum start pertama, pilih salah satu: bind ke alamat privat di `.env` (`HOST=127.0.0.1`, atau alamat VPN / tunnel), atau konfigurasikan autentikasi: `LIGHTRAG_API_KEY`, atau `AUTH_ACCOUNTS` bersama `TOKEN_SECRET` (buat dengan `openssl rand -hex 32`). Setelah `LIGHTRAG_API_KEY` di-set, route `/api/*` yang kompatibel dengan Ollama juga memerlukan key tersebut (klien Ollama mengirimnya sebagai `Authorization: Bearer <key>`); tanpa key, route tersebut tetap terbuka demi kompatibilitas klien. Ini berlaku untuk semua metode instalasi di bawah.
 
 ### Instal dari PyPI
 
@@ -201,6 +184,19 @@ lightrag-server
 ```
 
 Buka `http://localhost:9621/webui` untuk WebUI. Dokumentasi REST API interaktif ada di `http://localhost:9621/docs`. Ganti host dan port jika Anda mengubah `HOST` / `PORT`.
+
+**Memperbarui setelah `git pull`.** Sinkronkan ulang dengan extras yang Anda pasang di Langkah 2, ditambah `--locked --inexact`. Untuk Opsi B:
+
+```bash
+git pull
+uv sync --locked --inexact --extra test --extra offline   # Opsi A: --locked --inexact --extra api
+```
+
+- **Gunakan extras yang sama setiap kali.** Paket yang hanya dibutuhkan oleh extra yang terlewat tidak lagi dijaga pada versi terkuncinya, dan sinkronisasi tanpa `--inexact` akan mencopotnya.
+- **`--locked`** memasang persis versi yang dikunci `uv.lock`. Jika `uv.lock` tidak sesuai dengan `pyproject.toml`, perintah berhenti dengan error alih-alih menulis ulang `uv.lock`.
+- **`--inexact`** mempertahankan paket yang tidak ada di `uv.lock`, misalnya model spaCy dari `lightrag-download-cache --spacy-install`. `uv sync` biasa akan menghapusnya.
+
+Jika pull mengubah `lightrag_webui/`, ulangi juga Langkah 3.
 
 ### Menjalankan dengan Docker Compose
 
@@ -302,8 +298,8 @@ LightRAG adalah framework knowledge-graph RAG yang ringan dan merupakan alternat
 - **Efisiensi Retrieval Ekstrem & Biaya Rendah:** LightRAG tidak bergantung pada community report yang tidak efisien atau multi-hop reasoning untuk query kompleks. Ini secara drastis mengurangi jumlah panggilan LLM yang diperlukan pada fase indexing maupun querying, sehingga menurunkan response latency dan biaya komputasi LLM secara signifikan.
 - **Incremental Update & Selective Deletion:** LightRAG mengatasi tantangan dalam memperbarui dan menghapus konten secara selektif pada knowledge base berbasis graph, sehingga knowledge base tetap mutakhir dalam environment data yang dinamis. Ketika sebuah dokumen dihapus, sistem dapat menggunakan LLM cache yang dibuat saat indexing untuk dengan cepat membangun ulang entity dan relationship yang terdampak, sehingga efisiensi update meningkat secara signifikan.
 - **Beragam Engine Parsing Dokumen:** Pipeline pemrosesan dokumen LightRAG mendukung MinerU, Docling, dan Native serta dapat diperluas dengan parser pihak ketiga. Engine Native LightRAG secara efisien mem-parsing gambar, tabel, dan formula pada dokumen Word dan Markdown, sehingga sangat cocok untuk dokumen yang kaya konten multimodal. Engine Native juga otomatis mendeteksi dan mengoreksi section heading pada dokumen Word, meningkatkan ekstraksi konten dari dokumen dengan outline yang tidak konsisten dan menjadi fondasi untuk text chunking yang memahami struktur bagian.
-- **Beragam Strategi Text Chunking:** LightRAG mendukung empat strategi text chunking: `Fixed-length (F)`, `Recursive character (R)`, `Vector semantic (V)`, dan `Paragraph semantic (P)`. Strategi native LightRAG `Paragraph semantic (P)` **menyelaraskan batas chunk dengan batas semantik native dokumen**—heading, paragraf, dan tabel—sedekat mungkin. Hal ini mengurangi masalah seperti heading yang tidak cocok dengan konten atau hilangnya header row ketika tabel panjang dipecah.
-- **Beragam Storage Backend:** KV, vector, dan graph store default LightRAG menggunakan database in-memory dengan persistensi file lokal, sehingga cocok untuk mengevaluasi proyek dengan cepat. LightRAG juga mendukung beragam storage backend yang umum digunakan untuk deployment production dengan dataset besar.
+- **Beragam Strategi Text Chunking:** LightRAG mendukung strategi bawaan `Fixed-length (F)`, `Recursive character (R)`, `Vector semantic (V)`, dan `Paragraph semantic (P)`, ditambah callback chunker kustom `C`. Strategi `P` bekerja dengan sidecar terstruktur dari parser yang didukung dan **menyelaraskan batas chunk dengan batas semantik native dokumen**—heading, paragraf, dan tabel—sedekat mungkin. Hal ini mengurangi masalah seperti heading yang tidak cocok dengan konten atau hilangnya header row ketika tabel panjang dipecah.
+- **Beragam Storage Backend:** KV, vector, dan graph store default LightRAG adalah database in-memory dengan persistensi file lokal — hanya cocok untuk pengujian dan evaluasi skala kecil, **bukan untuk production**. LightRAG juga mendukung beragam storage backend yang umum digunakan (PostgreSQL direkomendasikan) untuk deployment production dengan dataset besar.
 
 ### Peningkatan Kemampuan Multimodal
 
@@ -347,7 +343,7 @@ Mode query default LightRAG adalah `mix`. Menggunakan mode `mix` umumnya menghas
 
 Saat memilih model Embedding, perhatikan kemampuan dukungan multilingual-nya. Karena kualitas retrieval LightRAG hanya memiliki ketergantungan terbatas pada model Embedding, disarankan memilih model berdimensi rendah dan cepat. Default `env.example`, OpenAI `text-embedding-3-large` (3072 dimensi), mengutamakan kualitas multilingual; `text-embedding-3-small` (1536 dimensi, set `EMBEDDING_DIM=1536`) lebih murah dan cepat. Model embedding mainstream yang mutakhir dapat bekerja dengan baik; untuk deployment lokal, `BAAI/bge-m3` merupakan pilihan yang solid. Kami sangat merekomendasikan deployment model Embedding secara lokal untuk memperoleh performa terbaik.
 
-**Catatan Penting**: Model Embedding harus ditentukan sebelum indexing dokumen, dan model yang sama harus digunakan pada fase query. Setelah dipilih, model embedding umumnya tidak dapat diubah. Jika diubah, Anda perlu melakukan re-embed terhadap seluruh text chunk, entity, dan relationship. LightRAG saat ini tidak menyediakan tool re-embedding. Beberapa storage backend (misalnya PostgreSQL) mengharuskan dimensi vector ditentukan saat membuat tabel untuk pertama kali, sehingga mengganti model Embedding memerlukan penghapusan tabel terkait vector agar LightRAG dapat membuatnya ulang.
+**Catatan Penting**: Tentukan model Embedding sebelum indexing dokumen dan gunakan model yang sama untuk query. Mengganti model memerlukan re-embed text chunk, entity, dan relationship. Gunakan utilitas `lightrag-rebuild-vdb` yang didukung untuk membangun ulang vector dari knowledge graph dan text chunk; lihat [Mengganti model embedding](./docs/ProgramingWithCore.md#switching-embedding-models). Jangan menghapus tabel vector atau working directory sebagai penggantinya.
 
 ### Mengaktifkan Reranking
 
@@ -395,7 +391,11 @@ LightRAG membutuhkan empat jenis backend storage:
 - **GRAPH_STORAGE**: Digunakan untuk menyimpan knowledge graph.
 - **DOC_STATUS_STORAGE**: Digunakan untuk menyimpan daftar dokumen.
 
-Secara default, storage backend LightRAG adalah database in-memory yang dipersist ke file. Storage default ini hanya ditujukan untuk development dan debugging, serta tidak cocok untuk production. Pada environment production, jika Anda lebih memilih satu backend untuk menangani keempat jenis storage, Anda dapat memilih PostgreSQL, MongoDB, atau OpenSearch. Sebagai alternatif, Anda dapat memilih database khusus untuk vector atau graph storage, misalnya Milvus atau Qdrant untuk vector storage, serta Neo4j atau Memgraph untuk graph storage.
+**Keempat storage default adalah database in-memory** (`JsonKVStorage`, `NanoVectorDBStorage`, `NetworkXStorage`, `JsonDocStatusStorage`): seluruh dataset berada di memori proses server dan file lokal di bawah `WORKING_DIR` hanya berfungsi sebagai persistensi, sehingga kapasitasnya dibatasi oleh RAM yang tersedia. Karena itu, storage default **hanya ditujukan untuk pengujian, evaluasi, dan debugging skala kecil, dan tidak cocok untuk production**.
+
+Untuk production, **PostgreSQL adalah backend yang direkomendasikan** — PostgreSQL dapat melayani keempat jenis storage sendirian; MongoDB dan OpenSearch adalah opsi single-backend lainnya. Sebagai alternatif, Anda dapat memilih database khusus untuk vector atau graph storage, misalnya Milvus atau Qdrant untuk vector storage, serta Neo4j atau Memgraph untuk graph storage.
+
+Untuk daftar lengkap implementasi yang tersedia per jenis storage, lihat [Storage Types Supported](./docs/LightRAG-API-Server.md#storage-types-supported).
 
 ### Konfigurasi Penting Lainnya untuk Pemrosesan Dokumen
 
@@ -417,12 +417,21 @@ Timeout LLM selama ekstraksi entity-relation biasanya berasal dari salah satu da
 - **Model terjebak dalam output loop.** Beberapa model (terutama model Qwen yang di-deploy secara lokal) terkadang masuk ke endless-output loop pada teks tertentu. Jika terjadi sesekali, cukup proses ulang dokumen satu kali dan masalah biasanya terselesaikan.
 - **Khusus referensi (strategi P chunking).** Saat menggunakan strategi paragraph-semantic (`P`) chunking (misalnya `LIGHTRAG_PARSER=...-iteP`), set `CHUNK_P_DROP_REFERENCES=true` untuk otomatis membuang block referensi yang cocok sebelum chunking. Ini mencegah referensi menghasilkan terlalu banyak entity dan relation bernilai rendah, salah satu penyebab umum timeout. Opsi ini juga dapat diaktifkan per file melalui filename hint `paper.[-P(drop_rf=true)].pdf`; parameter detection terkait (`CHUNK_P_REFERENCES_TAIL_N`, `CHUNK_P_REFERENCES_HEADINGS`) didokumentasikan di `env.example`.
 
+### Mengatasi Timeout Embedding
+
+Error seperti `Embedding func: Worker execution timeout after 60s` berasal dari embedding queue, yang memiliki timeout sendiri dan tidak mengikuti `LLM_TIMEOUT`:
+
+- **Timeout-nya adalah `EMBEDDING_TIMEOUT` (default `30`).** Seperti timeout LLM, execution timeout efektif adalah **dua kali** nilai yang dikonfigurasi, sehingga nilai default menampilkan `60s`. Menaikkan `LLM_TIMEOUT` tidak berpengaruh pada pemanggilan embedding.
+- **Penyebab yang umum adalah embedding service yang lambat.** Batch embedding yang sehat selesai dalam beberapa detik, sehingga menaikkan `EMBEDDING_TIMEOUT` biasanya hanya menyembunyikan masalah. Periksa embedding service terlebih dahulu.
+- **Sesuaikan concurrency dengan kemampuan service.** LightRAG mengirim hingga `EMBEDDING_FUNC_MAX_ASYNC` (default `8`) batch sekaligus. Dengan Ollama, set `OLLAMA_NUM_PARALLEL` minimal sebesar nilai itu atau turunkan `EMBEDDING_FUNC_MAX_ASYNC`, dan jaga agar model embedding tetap dimuat (`OLLAMA_KEEP_ALIVE=-1`, atau instance Ollama terpisah), karena pertukaran model dengan LLM di VRAM membuat request embedding macet.
+
 ### Konfigurasi Penting Lainnya untuk Query Dokumen
 
 Pada tahap query dokumen, Anda juga mungkin perlu menyesuaikan environment variable berikut sesuai kebutuhan:
 - **MAX_ENTITY_TOKENS / MAX_RELATION_TOKENS / MAX_TOTAL_TOKENS**: Mengontrol panjang token dari content hasil retrieval yang dikirim ke context LLM. Content hasil retrieval terdiri atas tiga bagian: `entities`, `relations`, dan `text chunks`. Panjang entity dan relation dapat dikontrol secara independen, sedangkan panjang text chunk ditentukan dengan mengurangi panjang entity dan relation dari panjang total.
 - **ENABLE_CONTENT_HEADINGS**: Mengontrol apakah section heading tempat sebuah text chunk berada dikirim ke LLM; aktif secara default, sehingga memberi context lebih kaya kepada LLM dan meningkatkan kualitas jawaban.
 - **ENABLE_LLM_CACHE**: Menentukan apakah hasil query di-cache. Aktif secara default; pertanyaan query, mode query, dan parameter model LLM yang identik akan mengembalikan hasil yang sama.
+- **KEYWORD_EXTRACTION_JSON_MODE**: Mengatur cara ekstraksi kata kunci query meminta output terstruktur dari LLM. `auto` (default) meminta `response_format={"type": "json_object"}`, dan mencoba ulang satu kali tanpa field tersebut hanya ketika provider menolak field itu sendiri; `json_object` selalu mengirimkannya, dan `none` tidak pernah mengirimkannya. Atur `json_object` atau `none` hanya jika Anda mengetahui dukungan provider Anda — server seperti LM Studio hanya menerima `json_schema`/`text` dan menjawab HTTP 400, yang sebelumnya membuat setiap query `hybrid`/`local`/`global` mengembalikan "No relevant context found".
 - **USER_PROMPT_PREFIX / USER_PROMPT_PREFIX_FILE**: Instruksi global yang ditambahkan di depan setiap `user_prompt` request (bagian "Additional Instructions" pada answer prompt), sehingga operator memiliki satu tempat untuk menyesuaikan output LLM. Nilai ini digabungkan secara verbatim, jadi akhiri nilainya sendiri dengan `\n\n`. Jika `user_prompt` request kosong, prefix itu sendiri menjadi instruksi yang dikirim ke LLM; hanya field API `disable_user_prompt_prefix` yang dapat menonaktifkannya, dan sebuah request tidak pernah dapat membaca atau menggantinya. Gunakan `USER_PROMPT_PREFIX_FILE` (nama file `.md`/`.txt` di bawah `PROMPT_DIR/user_prompt`) untuk teks panjang atau multi-paragraf, karena nilai `.env` harus tetap berada dalam satu baris.
 
 ### Entri WebUI dan Entri Bawaan
@@ -434,6 +443,8 @@ Server memasang dua entri WebUI dari satu build frontend. **`/webui`** adalah ko
 - **ENABLE_AI_CONTENT_NOTICE**: Memberi label AI-generated pada setiap jawaban yang **dihasilkan LLM** di kedua UI query (`/workspace` dan panel retrieval `/webui`); teks yang tidak ditulis model — jawaban standar saat tidak ada konteks dan output debug panel admin — tidak diberi label. Nonaktif secara default; ini hanya elemen UI dan tidak pernah masuk ke API response atau riwayat chat yang disimpan.
 
 Dua hal yang perlu diketahui sebelum mengarahkan end user ke `/workspace`. Pertama, parameter query di sana **diwarisi, tidak dapat diedit**: setiap query menggunakan pengaturan yang disimpan `/webui` di **browser yang sama** (default frontend jika belum ada yang disimpan), yang merupakan local state per browser, bukan kebijakan server-wide. Kedua, menyembunyikan UI admin adalah pemisahan UX, **bukan** batas keamanan — API tetap melakukan otorisasi untuk setiap endpoint di sisi server. Untuk perilaku lengkap entri query, lihat [LightRAG-API-Server.md](./docs/LightRAG-API-Server.md#the-workspace-query-entry).
+
+**Migrasi autentikasi WebUI:** Akses `/webui` dan `/workspace` yang terlindungi memerlukan `AUTH_ACCOUNTS` serta `TOKEN_SECRET` yang kuat dan bukan nilai bawaan. API key ditujukan untuk akses terprogram dan tidak lagi dimasukkan atau dikirim oleh WebUI. Pengguna WebUI API-key-only yang sudah ada harus mempertahankan key-nya, mengonfigurasi akun dan secret, me-restart, memuat ulang semua tab, lalu masuk. Deployment yang sepenuhnya terbuka (tanpa akun maupun API key efektif) tetap memakai alur token guest. Lihat [detail migrasi](docs/LightRAG-API-Server.md#webui-compatibility-change-account-only-protected-access).
 
 ## Menggunakan LightRAG sebagai SDK
 
@@ -570,19 +581,27 @@ Entri yang ditandai 🇨🇳 juga menyediakan terjemahan bahasa Mandarin sebagai
 
 ### Tool Pemeliharaan (`lightrag/tools/`)
 
-Tool yang berinteraksi dengan storage membaca `.env` dan environment variable dengan cara yang sama seperti server, jadi jalankan dari root proyek dengan konfigurasi yang sama. Beberapa tool menulis ulang storage secara in-place — periksa panduan terkait untuk mengetahui apakah server (dan writer lainnya) harus dihentikan terlebih dahulu; `rebuild_vdb` mewajibkannya.
+Tool yang berinteraksi dengan storage membaca `.env` dan environment variable dengan cara yang sama seperti server, jadi jalankan dari root proyek dengan konfigurasi yang sama. Beberapa tool menulis ulang storage secara in-place — periksa panduan terkait untuk mengetahui apakah server (dan writer lainnya) harus dihentikan terlebih dahulu; `rebuild_vdb` dan `clear_storage` mewajibkannya.
 
 **`rebuild_vdb.py`** — `lightrag-rebuild-vdb` — [README_REBUILD_VDB.md](./lightrag/tools/README_REBUILD_VDB.md)
 
 Menghapus dan membangun ulang seluruh vector storage dari sumber otoritatifnya (graph node/edge dan KV store `text_chunks`). Ini adalah jalur recovery setelah vector write gagal, dan setelah mengganti model atau dimensi embedding. Tool ini juga menyediakan pemeriksaan konsistensi read-only.
 
+**`clear_storage.py`** — `lightrag-clear-storage` — [README_CLEAR_STORAGE.md](./lightrag/tools/README_CLEAR_STORAGE.md)
+
+Menghapus seluruh data storage dari satu workspace secara offline, persis seperti tombol *Clear* di WebUI, setelah menampilkan apa yang akan dihapus dan meminta konfirmasi yang diketik. Ini adalah jalan keluar ketika server menolak start karena vector index kosong atau tidak terbaca, sementara datanya boleh dibuang dan rebuild akan sia-sia. Tidak pernah menyentuh LLM response cache. Server harus dihentikan terlebih dahulu.
+
 **`clean_llm_query_cache.py`** — `lightrag-clean-llmqc` — [README_CLEAN_LLM_QUERY_CACHE.md](./lightrag/tools/README_CLEAN_LLM_QUERY_CACHE.md)
 
 Menghapus entri LLM cache mode query (`mix:*`, `hybrid:*`, `local:*`, `global:*`, `naive:*`) sambil mempertahankan extraction cache yang mahal.
 
-**`migrate_llm_cache.py`** — `python -m lightrag.tools.migrate_llm_cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
+**`gc_llm_cache.py`** — `lightrag-gc-llm-cache [--apply]` — [README_GC_LLM_CACHE.md](./lightrag/tools/README_GC_LLM_CACHE.md)
 
-Memigrasikan cache mode default (extraction, summary, analisis multimodal) antar-KV storage backend dengan tetap mempertahankan isolasi workspace.
+Menghapus entri cache LLM yang chunk pemiliknya sudah tidak ada dan tidak lagi dirujuk oleh chunk lain yang masih ada. Entri ini tidak terjangkau oleh penghapusan dokumen dan masih menyimpan prompt ekstraksi beserta hasilnya. Secara default alat ini hanya melaporkan. Opsi `--apply` menghapus entri hanya setelah pembacaan ketat mengonfirmasi bahwa chunk sudah tidak ada.
+
+**`migrate_llm_cache.py`** — `lightrag-migrate-llm-cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
+
+Memigrasikan cache mode default (extraction, summary, analisis multimodal, smart-heading) antar-KV storage backend dengan tetap mempertahankan isolasi workspace.
 
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 

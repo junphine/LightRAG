@@ -52,6 +52,34 @@ def lightrag_log_records():
         logger.removeHandler(handler)
 
 
+@pytest.fixture
+def emulate_windows_newlines(monkeypatch):
+    """Make ``Path.write_text`` translate newlines the way it does on Windows.
+
+    Without ``newline=``, ``Path.write_text`` turns every ``\\n`` into
+    ``os.linesep``: CRLF on Windows, a no-op on Linux and macOS. CI runs on
+    Linux only, so a test that merely asserts "no CRLF in the file" passes
+    there whether or not the code under test pins ``newline="\\n"``. Under
+    this fixture a write that leaves ``newline`` unset (or ``None``) writes
+    CRLF on every platform, so such a test goes red on Linux too. An explicit
+    ``newline`` is passed through untouched.
+    """
+    import pathlib
+
+    original = pathlib.Path.write_text
+
+    def write_text(self, data, encoding=None, errors=None, newline=None):
+        return original(
+            self,
+            data,
+            encoding=encoding,
+            errors=errors,
+            newline="\r\n" if newline is None else newline,
+        )
+
+    monkeypatch.setattr(pathlib.Path, "write_text", write_text)
+
+
 @pytest.fixture(autouse=True)
 def _hermetic_mineru_env(monkeypatch):
     """Make every test start with parser-routing env vars in their unset state.
@@ -106,6 +134,13 @@ def _hermetic_mineru_env(monkeypatch):
     selection — captured once in ``pytest_configure`` before this runs (see
     ``requires_spacy_models``), independent of this per-test neutralization.
 
+    ``ENTITY_TYPE_PROMPT_FILE`` is pinned to ``""`` for the same
+    repopulation reason. A developer ``.env`` that names a profile makes every
+    ``LightRAG()`` construction resolve it under ``PROMPT_DIR`` (default
+    ``./prompts``, relative to the CWD), so any test that ``chdir``s into
+    ``tmp_path`` before constructing an instance fails with
+    ``FileNotFoundError``; the built-in default profile is what tests assume.
+
     Strip these variables globally; tests that need a specific mode can
     still ``monkeypatch.setenv(...)`` themselves and monkeypatch will
     restore the inherited value at teardown.
@@ -123,6 +158,7 @@ def _hermetic_mineru_env(monkeypatch):
     monkeypatch.delenv("DOCLING_ENDPOINT", raising=False)
     monkeypatch.delenv("DOCLING_ADDITIONAL_SUFFIXES", raising=False)
     monkeypatch.setenv("DOCX_SMART_HEADING", "false")
+    monkeypatch.setenv("ENTITY_TYPE_PROMPT_FILE", "")
 
 
 @pytest.fixture(autouse=True)
@@ -217,8 +253,43 @@ def _restore_lightrag_api_module_identity():
 _SPACY_DOWNLOAD_HINT = "lightrag-download-cache --spacy-install"
 
 
+def _refuse_package_installs(config) -> None:
+    """Make ``pipmaster.install`` report failure without running pip.
+
+    Provider modules install a missing SDK when they are imported
+    (``if not pm.is_installed(...): pm.install(...)``), and collection imports
+    them: two test modules import ``lightrag.llm.lmdeploy`` at module level.
+    CI's ``uv sync`` venv has no pip, so there the install fails on its own.
+    An environment that ships pip (the README's ``pip install -e``, conda,
+    ``python -m venv``) really installs, and ``lmdeploy[all]`` brings torch.
+
+    Refusing the call gives every environment CI's outcome: the guard returns
+    False and the module imports without the SDK, which the tests expect. The
+    suite must never change the environment it runs in.
+
+    Boundary: only ``pipmaster.install`` in this process is refused, because
+    that is the one installing entry point ``lightrag/`` calls. pipmaster's
+    other installers (``install_multiple``, ``ensure_packages``,
+    ``PackageManager().install`` ...) are not, and neither is a Python
+    subprocess a test starts. A new call site of either kind must stub its
+    install itself.
+    """
+    import pipmaster
+
+    real_install = pipmaster.install
+
+    def _refuse(package, *args, **kwargs):
+        return False
+
+    pipmaster.install = _refuse
+    config.add_cleanup(lambda: setattr(pipmaster, "install", real_install))
+
+
 def pytest_configure(config):
     """Register custom markers and capture the spaCy model / opt-in state."""
+    # First: collection and the imports below both run provider install guards.
+    _refuse_package_installs(config)
+
     config.addinivalue_line(
         "markers", "offline: marks tests as offline (no external dependencies)"
     )
