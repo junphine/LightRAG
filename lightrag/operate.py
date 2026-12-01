@@ -402,6 +402,11 @@ def _parse_mm_display_name(content: str, fallback: str) -> str:
     return fallback
 
 
+def _summary_description_line(description: str) -> str:
+    """Render one description as a line of the summary prompt's JSONL list."""
+    return json.dumps({"Description": description}, ensure_ascii=False)
+
+
 async def _handle_entity_relation_summary(
     description_type: str,
     entity_or_relation_name: str,
@@ -453,25 +458,14 @@ async def _handle_entity_relation_summary(
 
     # Iterative map-reduce process
     while True:
-        # Calculate total tokens in current list while periodically yielding so
-        # a large merge does not monopolize the event loop in single-worker mode.
-        total_tokens = 0
-        # Tokenize each description once; the chunk-building pass below
-        # reuses these counts instead of re-encoding the same strings.
-        desc_token_counts = []
-        for i, desc in enumerate(current_list, start=1):
-            tokens = len(tokenizer.encode(desc))
-            desc_token_counts.append(tokens)
-            total_tokens += tokens
-            await _cooperative_yield(i, every=32)
-
-        # If total length is within limits, perform final summarization
-        if total_tokens <= summary_context_size or len(current_list) <= 2:
-            if (
-                len(current_list) < force_llm_summary_on_merge
-                and total_tokens < summary_max_tokens
+        # A short list whose bare texts fit is stored as their join, with no
+        # LLM call and no prompt, so the prompt's JSON overhead must not decide
+        # this exit: it is measured on the bare texts, exactly as it is stored.
+        if len(current_list) < force_llm_summary_on_merge:
+            bare_tokens = sum(len(tokenizer.encode(desc)) for desc in current_list)
+            if bare_tokens < summary_max_tokens and (
+                bare_tokens <= summary_context_size or len(current_list) <= 2
             ):
-                # no LLM needed, just join the descriptions
                 # Sanitize for the same reason as the single-description
                 # early return above: inputs merged from pre-existing graph
                 # data are not guaranteed XML-safe.
@@ -479,22 +473,40 @@ async def _handle_entity_relation_summary(
                     separator.join(current_list)
                 )
                 return final_description if final_description else "", llm_was_used
-            else:
-                if total_tokens > summary_context_size and len(current_list) <= 2:
-                    logger.warning(
-                        f"Summarizing {entity_or_relation_name}: Oversize description found"
-                    )
-                # Final summarization of remaining descriptions - LLM will be used
-                final_summary = await _summarize_descriptions(
-                    description_type,
-                    entity_or_relation_name,
-                    current_list,
-                    global_config,
-                    llm_response_cache,
-                    truncation_tally=truncation_tally,
-                    truncation_write_ahead=truncation_write_ahead,
+
+        # Calculate total tokens in current list while periodically yielding so
+        # a large merge does not monopolize the event loop in single-worker mode.
+        total_tokens = 0
+        # Tokenize each description once; the chunk-building pass below
+        # reuses these counts instead of re-encoding the same strings.
+        # Count a description as _summarize_descriptions renders it (a JSON
+        # line plus its newline), because that rendering is what it trims to
+        # summary_context_size. Counting the bare text undercounts every group,
+        # and the trim then silently drops the descriptions at its tail.
+        desc_token_counts = []
+        for i, desc in enumerate(current_list, start=1):
+            tokens = len(tokenizer.encode(_summary_description_line(desc) + "\n"))
+            desc_token_counts.append(tokens)
+            total_tokens += tokens
+            await _cooperative_yield(i, every=32)
+
+        # If total length is within limits, perform final summarization
+        if total_tokens <= summary_context_size or len(current_list) <= 2:
+            if total_tokens > summary_context_size and len(current_list) <= 2:
+                logger.warning(
+                    f"Summarizing {entity_or_relation_name}: Oversize description found"
                 )
-                return final_summary, True  # LLM was used for final summarization
+            # Final summarization of remaining descriptions - LLM will be used
+            final_summary = await _summarize_descriptions(
+                description_type,
+                entity_or_relation_name,
+                current_list,
+                global_config,
+                llm_response_cache,
+                truncation_tally=truncation_tally,
+                truncation_write_ahead=truncation_write_ahead,
+            )
+            return final_summary, True  # LLM was used for final summarization
 
         # Need to split into chunks - Map phase
         # Ensure each chunk has minimum 2 descriptions to guarantee progress
@@ -615,21 +627,27 @@ async def _summarize_descriptions(
     tokenizer = global_config["tokenizer"]
     summary_context_size = global_config["summary_context_size"]
 
-    # Create list of JSON objects with "Description" field
-    json_descriptions = [{"Description": desc} for desc in description_list]
-
     # Use truncate_list_by_token_size for length truncation
-    truncated_json_descriptions = await atruncate_list_by_token_size(
-        json_descriptions,
-        key=lambda x: json.dumps(x, ensure_ascii=False),
+    truncated_descriptions = await atruncate_list_by_token_size(
+        description_list,
+        key=_summary_description_line,
         separator="\n",
         max_token_size=summary_context_size,
         tokenizer=tokenizer,
     )
+    # The map phase sizes groups to fit, so a trim here means an oversize
+    # description (a forced pair, or a final list of two): say what is lost.
+    dropped = len(description_list) - len(truncated_descriptions)
+    if dropped:
+        logger.warning(
+            f"Summarizing {description_type}:{description_name}: {dropped} of "
+            f"{len(description_list)} descriptions exceed summary_context_size "
+            f"({summary_context_size} tokens) and are left out of the summary"
+        )
 
     # Convert to JSONL format (one JSON object per line)
     joined_descriptions = "\n".join(
-        json.dumps(desc, ensure_ascii=False) for desc in truncated_json_descriptions
+        _summary_description_line(desc) for desc in truncated_descriptions
     )
 
     # Prepare context for the prompt
@@ -956,10 +974,43 @@ def _looks_like_json_extraction_result(result: str) -> bool:
     if stripped.startswith(("{", "[")):
         return True
 
-    if stripped.startswith("```"):
+    if stripped.startswith(("```", "~~~")):
         return strip_markdown_code_fence(stripped).strip().startswith(("{", "["))
 
     return False
+
+
+def _json_extraction_field_text(
+    value: Any, list_separator: str | None, context: str = ""
+) -> str:
+    """Read one JSON extraction field as the text the record parsers expect.
+
+    A JSON ``null`` is an empty field, never the string ``"None"``. With a
+    ``list_separator``, an array (``"keywords": ["a", "b"]``) is joined into
+    the separated string the delimited text format carries, so it is not
+    stored as its Python repr; ``null`` and blank items are skipped.
+
+    Without one the field is an identifier (entity name, relation endpoint):
+    a one-item array is that item, and any other array or an object is read
+    as empty, so the caller drops the record instead of storing a repr as a
+    name. Joining or picking one of several names would invent an entity or
+    guess the wrong one. ``context`` names the field in that warning. This
+    split old names that used to be equal, an accepted one-time residue: see
+    docs/design/PurgeRecoveryContract.md, "Accepted split: JSON identifiers
+    that are not strings".
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        items = [item for item in value if item is not None and str(item).strip()]
+        if list_separator is not None:
+            return list_separator.join(str(item) for item in items)
+        if len(items) == 1 and not isinstance(items[0], (list, tuple, dict)):
+            return str(items[0])
+    elif list_separator is not None or not isinstance(value, dict):
+        return str(value)
+    logger.warning(f"{context}: JSON identifier is not a single name, dropped")
+    return ""
 
 
 async def _process_json_extraction_result(
@@ -1031,7 +1082,10 @@ async def _process_json_extraction_result(
 
         try:
             entity_name = normalize_entity_name(
-                str(entity_data.get("name", "")), final_space_pass=False
+                _json_extraction_field_text(
+                    entity_data.get("name"), None, f"{chunk_key}: entity name"
+                ),
+                final_space_pass=False,
             )
             if not entity_name or not entity_name.strip():
                 logger.info(
@@ -1040,7 +1094,8 @@ async def _process_json_extraction_result(
                 continue
 
             entity_type = sanitize_and_normalize_extracted_text(
-                str(entity_data.get("type", "")), remove_inner_quotes=True
+                _json_extraction_field_text(entity_data.get("type"), ", "),
+                remove_inner_quotes=True,
             )
             entity_type = _normalize_and_validate_entity_type(
                 entity_type, f"{chunk_key}: entity '{entity_name}'"
@@ -1049,7 +1104,8 @@ async def _process_json_extraction_result(
                 continue
 
             entity_description = sanitize_and_normalize_extracted_text(
-                str(entity_data.get("description", "")), multiline=True
+                _json_extraction_field_text(entity_data.get("description"), "\n"),
+                multiline=True,
             )
             if not entity_description.strip():
                 logger.warning(
@@ -1093,10 +1149,16 @@ async def _process_json_extraction_result(
 
         try:
             source = normalize_entity_name(
-                str(rel_data.get("source", "")), final_space_pass=False
+                _json_extraction_field_text(
+                    rel_data.get("source"), None, f"{chunk_key}: relation source"
+                ),
+                final_space_pass=False,
             )
             target = normalize_entity_name(
-                str(rel_data.get("target", "")), final_space_pass=False
+                _json_extraction_field_text(
+                    rel_data.get("target"), None, f"{chunk_key}: relation target"
+                ),
+                final_space_pass=False,
             )
 
             if not source:
@@ -1114,12 +1176,14 @@ async def _process_json_extraction_result(
                 continue
 
             edge_keywords = sanitize_and_normalize_extracted_text(
-                str(rel_data.get("keywords", "")), remove_inner_quotes=True
+                _json_extraction_field_text(rel_data.get("keywords"), ", "),
+                remove_inner_quotes=True,
             )
             edge_keywords = edge_keywords.replace("，", ",")
 
             edge_description = sanitize_and_normalize_extracted_text(
-                str(rel_data.get("description", "")), multiline=True
+                _json_extraction_field_text(rel_data.get("description"), "\n"),
+                multiline=True,
             )
 
             if not edge_description.strip():
@@ -1648,6 +1712,33 @@ async def _parse_extract_row(
     )
 
 
+def _align_edge_to_held(
+    held_keys: set[tuple[str, str]],
+    edge_key: tuple[str, str],
+    records: list[dict],
+) -> tuple[tuple[str, str], list[dict]]:
+    """Return ``edge_key`` and ``records`` as an earlier pass holds the relation.
+
+    Relations are undirected, so a later pass that names a held relation with
+    its endpoints swapped names the same relation. When ``held_keys`` has only
+    the reversed key, that key is returned with copies of ``records`` whose
+    ``src_id`` / ``tgt_id`` follow it, so a key always equals its records'
+    endpoints. Otherwise both arguments are returned unchanged.
+
+    ``held_keys`` must be the keys held BEFORE the pass being folded in: two
+    directions first emitted by one pass are both kept, as they are for the
+    initial extraction, so passing the live dict would drop one of them.
+    """
+    if edge_key not in held_keys:
+        held_key = (edge_key[1], edge_key[0])
+        if held_key in held_keys:
+            return held_key, [
+                {**record, "src_id": held_key[0], "tgt_id": held_key[1]}
+                for record in records
+            ]
+    return edge_key, records
+
+
 def _merge_chunk_records(
     nodes: dict[str, list[dict]],
     edges: dict[tuple[str, str], list[dict]],
@@ -1657,12 +1748,16 @@ def _merge_chunk_records(
     """Fold one row's records into a chunk's records.
 
     Same rule as ``extract_entities`` uses for gleaning: for a name already
-    present, the version with the longer description wins.
+    present, the version with the longer description wins. A relation matches
+    in either direction, but only against the rows folded in before this one.
     """
+    held_edge_keys = set(edges)
     for target, incoming in ((nodes, new_nodes), (edges, new_edges)):
         for key, records in incoming.items():
             if not records:
                 continue
+            if target is edges:
+                key, records = _align_edge_to_held(held_edge_keys, key, records)
             existing = target.get(key)
             if not existing:
                 target[key] = list(records)
@@ -2104,6 +2199,21 @@ def _surviving_chunk_file_paths(
     return limited
 
 
+def _rebuild_record_chunk_ids(
+    chunk_ids: list[str], limited_chunk_ids: list[str], limit_method: str
+) -> list[str]:
+    """Chunks whose records a rebuild reads, matching the insert merge.
+
+    Under KEEP the merge drops records of chunks past the cap, so only the
+    capped list counts. Under FIFO the cap trims ``source_id`` alone and every
+    chunk's records stay, so a rebuild from the capped list would drop the
+    facts and weight of surviving chunks outside the window.
+    """
+    if limit_method == SOURCE_IDS_LIMIT_METHOD_KEEP:
+        return limited_chunk_ids
+    return chunk_ids
+
+
 async def _rebuild_single_entity(
     knowledge_graph_inst: BaseGraphStorage,
     entities_vdb: BaseVectorStorage,
@@ -2218,9 +2328,13 @@ async def _rebuild_single_entity(
         identifier=f"`{entity_name}`",
     )
 
-    # Collect all entity data from relevant (limited) chunks
+    # Collect entity data from the chunks the insert merge reads it from:
+    # _merge_nodes_then_upsert keeps only the capped chunks' records under KEEP
+    # and every chunk's records under FIFO, where the cap trims source_id only.
     all_entity_data = []
-    for chunk_id in limited_chunk_ids:
+    for chunk_id in _rebuild_record_chunk_ids(
+        normalized_chunk_ids, limited_chunk_ids, limit_method
+    ):
         if chunk_id in chunk_entities and entity_name in chunk_entities[chunk_id]:
             all_entity_data.extend(chunk_entities[chunk_id][entity_name])
 
@@ -2457,9 +2571,13 @@ async def _rebuild_single_relationship(
     # directions); each chunk contributes weight once, keeping its first record's
     # weight -- the same rule _merge_edges_then_upsert applies on insert, so a
     # rebuild does not re-inflate a weight the insert counted once.
+    # The chunks are those _merge_edges_then_upsert reads records from (see
+    # _rebuild_record_chunk_ids).
     all_relationship_data = []
     weight_by_chunk: dict[str, float] = {}
-    for chunk_id in limited_chunk_ids:
+    for chunk_id in _rebuild_record_chunk_ids(
+        normalized_chunk_ids, limited_chunk_ids, limit_method
+    ):
         if chunk_id in chunk_relationships:
             # Check both (src, tgt) and (tgt, src) since relationships can be bidirectional
             for edge_key in [(src, tgt), (tgt, src)]:
@@ -2542,8 +2660,10 @@ async def _rebuild_single_relationship(
         if kw_str:
             all_keywords.update(k.strip() for k in kw_str.split(",") if k.strip())
 
+    # Joined exactly as _merge_edges_then_upsert joins them, so a rebuilt
+    # relation stores and embeds the same keyword string ingestion wrote.
     combined_keywords = (
-        ", ".join(sorted(all_keywords))
+        ",".join(sorted(all_keywords))
         if all_keywords
         else current_relationship.get("keywords", "")
     )
@@ -4865,9 +4985,14 @@ async def extract_entities(
                     maybe_nodes[entity_name] = list(glean_entities)
                 await _cooperative_yield(i, every=8)
 
+            held_edge_keys = set(maybe_edges)
             for i, (edge_key, glean_edge_list) in enumerate(
                 glean_edges.items(), start=1
             ):
+                # A held relation re-emitted with swapped endpoints is the same one.
+                edge_key, glean_edge_list = _align_edge_to_held(
+                    held_edge_keys, edge_key, glean_edge_list
+                )
                 if edge_key in maybe_edges:
                     # Compare description lengths and keep the better one
                     original_desc_len = len(
@@ -5372,7 +5497,9 @@ async def kg_query(
         # (with regenerated reference IDs) than the code that wrote an older
         # entry. Serving that entry pairs its citations with a reference list
         # that no longer has them, so every KG answer written before must
-        # miss. Only the KG key carries it: the naive context is unchanged.
+        # miss. Only the KG key carries it unconditionally: a naive request
+        # changes context only when its own check drops chunks, and marks the
+        # key then (see naive_query).
         "\n<kg_total_budget>\n",
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         # Present only when the search swaps keyword lists between stores. An
@@ -6399,6 +6526,28 @@ async def _apply_token_truncation(
     }
 
 
+def _fit_prefix(count: int, candidate: Callable[[int], tuple[bool, Any]]) -> Any:
+    """Return ``candidate``'s result for the longest prefix length that fits.
+
+    ``candidate(n)`` renders the first ``n`` records and returns
+    ``(fits, result)``. Search prefixes, then verify the exact survivor
+    rendering: tokenization need not be strictly monotonic at record or
+    template boundaries. The result for length 0 is returned unchecked.
+    """
+    low, high = 0, count
+    while low < high:
+        mid = (low + high + 1) // 2
+        if candidate(mid)[0]:
+            low = mid
+        else:
+            high = mid - 1
+    fits, result = candidate(low)
+    while not fits and low:
+        low -= 1
+        fits, result = candidate(low)
+    return result
+
+
 def _fit_kg_context_to_total_budget(
     entities: list[dict],
     relations: list[dict],
@@ -6500,41 +6649,25 @@ def _fit_kg_context_to_total_budget(
             [record for kind, record in records if kind == "relation"],
         )
 
-    # Search prefixes, then verify the exact survivor rendering. Tokenization
-    # need not be strictly monotonic at record or template boundaries.
-    def fit_prefix(count, candidate):
-        low, high = 0, count
-        while low < high:
-            mid = (low + high + 1) // 2
-            if candidate(mid)[0]:
-                low = mid
-            else:
-                high = mid - 1
-        fits, result = candidate(low)
-        while not fits and low:
-            low -= 1
-            fits, result = candidate(low)
-        return result
-
     if not render(entities, relations, [])[0]:
         all_entities, all_relations = entities, relations
-        entities, relations, _, _, _ = fit_prefix(
+        entities, relations, _, _, _ = _fit_prefix(
             len(ranked), lambda count: render(*graph_prefix(count), [])
         )
         # An oversized row in one source must not block the other source's
         # smaller records. Extend each remaining source prefix independently.
-        entities, relations, _, _, _ = fit_prefix(
+        entities, relations, _, _, _ = _fit_prefix(
             len(all_entities),
             lambda count: render(all_entities[:count], relations, []),
         )
-        entities, relations, _, _, _ = fit_prefix(
+        entities, relations, _, _, _ = _fit_prefix(
             len(all_relations),
             lambda count: render(entities, all_relations[:count], []),
         )
     fits, result = render(entities, relations, chunks)
     if fits:
         return result
-    return fit_prefix(
+    return _fit_prefix(
         len(chunks), lambda count: render(entities, relations, chunks[:count])
     )
 
@@ -6884,7 +7017,7 @@ async def _build_context_str(
         )
         logger.warning(
             f"Token budget left no room for any of {len(truncated_chunks)} "
-            f"retrieved chunks once their reference list was rendered "
+            f"retrieved chunks once the context was rendered into the prompt "
             f"(max_total_tokens: {max_total_tokens}); {outcome}. "
             "Raise max_total_tokens or lower max_entity_tokens / max_relation_tokens."
         )
@@ -7736,6 +7869,45 @@ async def _find_related_text_unit_from_relations(
     return result_chunks
 
 
+def _fit_naive_chunks_to_total_budget(
+    chunks: list[dict],
+    query: str,
+    max_total_tokens: int,
+    tokenizer: Tokenizer,
+    render_prompt: Callable[[str], str],
+) -> tuple[list[dict], list[dict], str, str] | None:
+    """Keep the leading chunks whose rendered naive prompt fits the total budget.
+
+    Run in the tokenizer executor. ``render_prompt`` turns a context into the
+    system prompt that is sent, so the reference list, the context template and
+    every place the caller's template renders the context are all charged.
+    Return ``(references, chunks_with_reference_ids, context, system_prompt)``
+    for the longest fitting prefix, with reference IDs rebuilt from the chunks
+    that are kept, or None when not even the first chunk fits. Conversation
+    history and provider message framing are outside this query-context budget.
+    """
+    query_tokens = len(tokenizer.encode(query))
+
+    def render(count):
+        references, rendered_chunks = generate_reference_list_from_chunks(
+            chunks[:count]
+        )
+        context = PROMPTS["naive_query_context"].format(
+            text_chunks_str=render_chunks_context_text(rendered_chunks),
+            reference_list_str="\n".join(
+                f"[{ref['reference_id']}] {ref['file_path']}" for ref in references
+            ),
+        )
+        prompt = render_prompt(context)
+        fits = len(tokenizer.encode(prompt)) + query_tokens <= max_total_tokens
+        return fits, (references, rendered_chunks, context, prompt)
+
+    fits, result = render(len(chunks))
+    if not fits:
+        result = _fit_prefix(len(chunks) - 1, render)
+    return result if result[1] else None
+
+
 @overload
 async def naive_query(
     query: str,
@@ -7884,10 +8056,35 @@ async def naive_query(
         )
         return None
 
-    # Generate reference list from processed chunks using the new common function
-    reference_list, processed_chunks_with_ref_ids = generate_reference_list_from_chunks(
-        processed_chunks
+    # The chunk limit above reserves a fixed allowance for the reference list
+    # and the context template, and counts the context slot once. Check the
+    # prompt that is actually sent and drop trailing chunks until it fits, so
+    # max_total_tokens bounds naive queries the same way it bounds graph modes.
+    def render_sys_prompt(context: str) -> str:
+        return sys_prompt_template.format(
+            response_type=query_param.response_type,
+            user_prompt=effective_user_prompt.slot,
+            content_data=context,
+        )
+
+    fitted = await run_in_tokenizer_executor(
+        _fit_naive_chunks_to_total_budget,
+        processed_chunks,
+        query,
+        max_total_tokens,
+        tokenizer,
+        render_sys_prompt,
     )
+    if fitted is None:
+        logger.warning(
+            f"Token budget left no room for any of {len(processed_chunks)} "
+            f"retrieved chunks once the context was rendered into the prompt "
+            f"(max_total_tokens: {max_total_tokens}); the query returns no result. "
+            "Raise max_total_tokens."
+        )
+        return None
+    reference_list, processed_chunks_with_ref_ids, context_content, sys_prompt = fitted
+    budget_dropped_chunks = len(processed_chunks_with_ref_ids) < len(processed_chunks)
 
     logger.info(f"Final context: {len(processed_chunks_with_ref_ids)} chunks")
 
@@ -7912,30 +8109,10 @@ async def naive_query(
         "final_chunks_count": len(processed_chunks_with_ref_ids),
     }
 
-    # Build chunks_context from processed chunks with reference IDs
-    text_units_str = render_chunks_context_text(processed_chunks_with_ref_ids)
-    reference_list_str = "\n".join(
-        f"[{ref['reference_id']}] {ref['file_path']}"
-        for ref in reference_list
-        if ref["reference_id"]
-    )
-
-    naive_context_template = PROMPTS["naive_query_context"]
-    context_content = naive_context_template.format(
-        text_chunks_str=text_units_str,
-        reference_list_str=reference_list_str,
-    )
-
     if query_param.only_need_context and not query_param.only_need_prompt:
         return QueryResult(
             content=context_content, raw_data=raw_data, llm_generated=False
         )
-
-    sys_prompt = sys_prompt_template.format(
-        response_type=query_param.response_type,
-        user_prompt=effective_user_prompt.slot,
-        content_data=context_content,
-    )
 
     user_query = query
 
@@ -7968,6 +8145,13 @@ async def naive_query(
         effective_user_prompt.text,
         query_param.enable_rerank,
         global_config.get("enable_content_headings", False),
+        # Present only when the rendered-prompt check dropped chunks. Before
+        # that check existed the same request sent every chunk, so an answer
+        # cached then cites references the rebuilt list no longer has and must
+        # miss. A request that fits builds the same context as before and keeps
+        # hitting, which is why _ANSWER_CACHE_POLICY_VERSION does not need a
+        # bump.
+        *(("\n<naive_total_budget>\n",) if budget_dropped_chunks else ()),
         *(("\n<system_prompt>\n", system_prompt) if system_prompt else ()),
         "\n<llm_identity>\n",
         serialize_llm_cache_identity(llm_cache_identity),

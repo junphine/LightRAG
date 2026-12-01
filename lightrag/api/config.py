@@ -87,9 +87,11 @@ def get_default_host(binding_type: str, *, use_llm_host: bool = True) -> str:
         # Let the SDK choose its regional endpoint unless explicitly overridden.
         "bedrock": "DEFAULT_BEDROCK_ENDPOINT",
         "gemini": "DEFAULT_GEMINI_ENDPOINT",
+        "voyageai": "DEFAULT_VOYAGEAI_ENDPOINT",
     }
     default_host = defaults.get(binding_type, "http://localhost:11434")
-    if use_llm_host and binding_type != "azure_openai":
+    # voyageai is embedding-only, so LLM_BINDING_HOST never names its endpoint.
+    if use_llm_host and binding_type not in {"azure_openai", "voyageai"}:
         return os.getenv("LLM_BINDING_HOST", default_host)
     return default_host
 
@@ -745,6 +747,11 @@ def parse_args() -> argparse.Namespace:
     # EMBEDDING_MODEL defaults to None - each binding will use its own default model
     # e.g., OpenAI uses "text-embedding-3-small", Jina uses "jina-embeddings-v4"
     args.embedding_model = get_env_value("EMBEDDING_MODEL", None, special_none=True)
+    # Model behind an opaque Bedrock ARN (application inference profile,
+    # provisioned throughput); shapes the request, EMBEDDING_MODEL is invoked.
+    args.bedrock_embedding_base_model = get_env_value(
+        "BEDROCK_EMBEDDING_BASE_MODEL", None, special_none=True
+    )
     # EMBEDDING_DIM defaults to None - each binding will use its own default dimension
     # Value is inherited from provider defaults via wrap_embedding_func_with_attrs decorator
     args.embedding_dim = get_env_value("EMBEDDING_DIM", None, int, special_none=True)

@@ -964,9 +964,10 @@ class BaseGraphStorage(StorageNameSpace, ABC):
     # ``LightRAG._admin_write_gate`` keys off this: where it is ``True`` the
     # admin graph writers take the workspace admin lock and the pipeline
     # ``busy`` reservation; where it is ``False`` (every server-backed store,
-    # which has row/transaction-level concurrency of its own) they run
-    # unserialized, unless a chunk-tracking KV storage asks for the gate
-    # through ``BaseKVStorage.buffers_writes_per_process``.
+    # which has row/transaction-level concurrency of its own) only a rename, a
+    # merge or an entity deletion takes the admin lock, unless a chunk-tracking
+    # KV storage asks for the whole gate through
+    # ``BaseKVStorage.buffers_writes_per_process``.
     #
     # ``ClassVar`` on purpose: the storage bases are dataclasses, so a bare
     # annotated attribute would become an ``__init__`` field and change the
@@ -1109,6 +1110,11 @@ class BaseGraphStorage(StorageNameSpace, ABC):
         Returns:
             A list of (source_id, target_id) tuples representing edges,
             or None if the node doesn't exist
+
+        **The queried node is not guaranteed to come first.** NetworkX, Neo4j
+        and PostgreSQL list it first; MongoDB, Memgraph and OpenSearch return
+        each edge in its stored direction. Relations are undirected, so a
+        caller must match the queried node on either side of the tuple.
 
         Three outcomes, three answers — implementations must not merge them:
 
