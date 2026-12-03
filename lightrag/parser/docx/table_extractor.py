@@ -12,8 +12,10 @@ from typing import List
 
 from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
 from .ooxml import is_on
+from .zip_budget import DocxTableExpansionBudget
 from .drawing_image_extractor import (
     DrawingExtractionContext,
+    extract_alternate_content_image_text,
     extract_drawing_placeholder_from_element,
     extract_vml_image_placeholder_from_element,
 )
@@ -88,6 +90,14 @@ def extract_text_from_run_table(
             )
         elif tag in ("pict", "object"):
             text += extract_vml_image_placeholder_from_element(
+                child,
+                context=drawing_context,
+                include_extended_attrs=True,
+            )
+        elif tag == "AlternateContent":
+            # Word's wrapper around a shape, text box or group; only an
+            # image inside it yields a placeholder.
+            text += extract_alternate_content_image_text(
                 child,
                 context=drawing_context,
                 include_extended_attrs=True,
@@ -280,6 +290,7 @@ class TableExtractor:
         drawing_context: DrawingExtractionContext = None,
         style_attributes=None,
         styles_outline=None,
+        expansion_budget: DocxTableExpansionBudget | None = None,
     ) -> dict:
         """
         Extract table to 2D string array with metadata (paraIds, header info).
@@ -311,6 +322,9 @@ class TableExtractor:
                 title-block table channel (smart-only; legacy passes None)
             styles_outline: Optional style-id -> outline-level map used for
                 the cell ``has_outline`` feature
+            expansion_budget: The document's ``DocxTableExpansionBudget``,
+                charged for each grid row and each repeated merged text; pass
+                one per document. Without it the table gets its own.
 
         Returns:
             Dict with:
@@ -329,6 +343,8 @@ class TableExtractor:
         """
         tbl = table._tbl
         collect_features = style_attributes is not None
+        if expansion_budget is None:
+            expansion_budget = DocxTableExpansionBudget()
 
         # Get number of columns from tblGrid
         tbl_grid = tbl.find(qn("w:tblGrid"))
@@ -364,6 +380,8 @@ class TableExtractor:
         vmerge_content = {}  # Track vertical merge by column: {col: {'text': str, 'para_id': str, 'para_id_end': str}}
 
         for tr in iter_blocks(tbl, _ROW_TAGS):
+            # The grid row is num_cols wide whatever cells the row has.
+            expansion_budget.spend(num_cols)
             row_data = [""] * num_cols  # Pre-fill with empty strings
             row_para_ids = [None] * num_cols  # Pre-fill with None
             row_para_ids_end = [None] * num_cols  # Pre-fill with None for last paraId
@@ -526,6 +544,10 @@ class TableExtractor:
 
                 # Place content at starting grid position only
                 if grid_col < num_cols:
+                    if is_vmerge_continue:
+                        # Charged where the repeated text enters the grid: a
+                        # hidden or off-grid continuation adds none.
+                        expansion_budget.spend(len(cell_text))
                     row_data[grid_col] = cell_text
                     row_para_ids[grid_col] = cell_para_id
                     row_para_ids_end[grid_col] = cell_para_id_end

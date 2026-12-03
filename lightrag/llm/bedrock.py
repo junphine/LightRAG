@@ -17,12 +17,14 @@ from tenacity import (
     retry,
     stop_after_attempt,
     wait_exponential,
+    retry_if_exception,
     retry_if_exception_type,
 )
 
 from collections.abc import AsyncIterator
 from typing import Any, Union
 
+from lightrag.exceptions import ContentPolicyViolationError
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -85,12 +87,17 @@ def _bedrock_client_kwargs(
     aws_secret_access_key: str | None = None,
     aws_session_token: str | None = None,
     timeout: int | None = None,
+    sdk_retries: bool = True,
 ) -> dict:
     """Build kwargs for aioboto3 ``session.client("bedrock-runtime", ...)``.
 
     ``timeout`` (seconds) maps to botocore ``connect_timeout``/``read_timeout``,
     mirroring how the OpenAI driver applies one scalar timeout to every request
     phase. When None, botocore's defaults (60s each) stay in effect.
+
+    Pass ``sdk_retries=False`` for a call made inside ``@retry``: that decorator
+    owns retries, and botocore's own (up to 5 attempts by default) would
+    multiply them. A streamed response runs outside ``@retry`` and keeps them.
     """
     client_kwargs: dict = {"region_name": region}
     if endpoint_url is not None:
@@ -101,14 +108,68 @@ def _bedrock_client_kwargs(
         client_kwargs["aws_secret_access_key"] = aws_secret_access_key
     if aws_session_token:
         client_kwargs["aws_session_token"] = aws_session_token
+    config_kwargs: dict = {}
     # <= 0 or unset keeps botocore's defaults (60s each).
     timeout = provider_timeout(timeout)
     if timeout is not None:
-        client_kwargs["config"] = BotocoreConfig(
-            connect_timeout=timeout,
-            read_timeout=timeout,
-        )
+        config_kwargs["connect_timeout"] = timeout
+        config_kwargs["read_timeout"] = timeout
+    if not sdk_retries:
+        config_kwargs["retries"] = {"total_max_attempts": 1}
+    if config_kwargs:
+        client_kwargs["config"] = BotocoreConfig(**config_kwargs)
     return client_kwargs
+
+
+def _collect_guardrail_actions(node: Any) -> list[str]:
+    """Collect every ``action`` value from a Bedrock guardrail trace.
+
+    The assessment shapes differ per policy (topic, content, word,
+    sensitive-information), so the walk is structural rather than a list of
+    known paths; the caller decides which action values are usable.
+    """
+    actions: list[str] = []
+    if isinstance(node, dict):
+        action = node.get("action")
+        if isinstance(action, str):
+            actions.append(action)
+        for value in node.values():
+            actions.extend(_collect_guardrail_actions(value))
+    elif isinstance(node, list):
+        for item in node:
+            actions.extend(_collect_guardrail_actions(item))
+    return actions
+
+
+def _guardrail_blocked(actions: list[str]) -> bool:
+    """Report whether a ``guardrail_intervened`` trace is a block.
+
+    Assessment actions are ``BLOCKED``, ``ANONYMIZED`` or ``NONE`` (a policy
+    that detected nothing to act on, or runs in detect-only mode). Any
+    ``BLOCKED`` is a block. Otherwise the intervention is usable masked output
+    only when at least one assessment ``ANONYMIZED``; a trace that is absent,
+    empty or all ``NONE`` proves nothing and fails closed.
+    """
+    if "BLOCKED" in actions:
+        return True
+    return "ANONYMIZED" not in actions
+
+
+def _content_policy_violation(
+    stop_reason: str, actions: list[str] | None = None
+) -> ContentPolicyViolationError:
+    """Build the non-retryable error for a Bedrock moderation verdict."""
+    detail = f"stopReason={stop_reason}"
+    if actions is not None:
+        detail = f"{detail}, actions={sorted(set(actions))}"
+    message = f"Bedrock content moderation rejected the response ({detail})"
+    if actions is not None and not actions:
+        message += (
+            "; no guardrail trace was returned, so a masking (ANONYMIZE) "
+            "intervention cannot be told from a block: set "
+            'guardrailConfig.trace="enabled" to accept masked responses'
+        )
+    return ContentPolicyViolationError(message)
 
 
 def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> None:
@@ -122,6 +183,8 @@ def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> N
         BedrockRateLimitError: For rate limiting and throttling issues (retryable)
         BedrockConnectionError: For network and server issues (retryable)
         BedrockTimeoutError: For timeout issues (retryable)
+        ContentPolicyViolationError: For provider moderation verdicts
+            (non-retryable), re-raised unchanged
         BedrockError: For validation and other non-retryable errors
     """
     error_message = str(e)
@@ -143,6 +206,12 @@ def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> N
         elif error_code in ["ServiceUnavailableException", "InternalServerException"]:
             logging.error(f"{operation} connection error: {error_msg}")
             raise BedrockConnectionError(f"Service error: {error_msg}")
+
+        # Any other 429 (ModelNotReadyException, ...): botocore retries every
+        # 429, so a call that turns its retries off must retry these here.
+        elif e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 429:
+            logging.error(f"{operation} rate limit error: {error_msg}")
+            raise BedrockRateLimitError(f"Rate limit error: {error_msg}")
 
         # Check for 5xx HTTP status codes (retryable)
         elif e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) >= 500:
@@ -177,6 +246,7 @@ def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> N
             BedrockConnectionError,
             BedrockTimeoutError,
             BedrockError,
+            ContentPolicyViolationError,
         ),
     ):
         raise
@@ -187,6 +257,58 @@ def _handle_bedrock_exception(e: Exception, operation: str = "Bedrock API") -> N
         raise BedrockError(f"Unexpected error: {error_message}")
 
 
+def _converse_usage_counts(usage: dict[str, Any]) -> dict[str, int]:
+    """Token counts for ``TokenTracker`` from a Converse ``usage`` block.
+
+    With prompt caching, Converse reports ``inputTokens`` for the uncached
+    tokens only; cache reads and writes arrive in ``cacheReadInputTokens`` and
+    ``cacheWriteInputTokens``. ``prompt_tokens`` is the whole prompt, the same
+    meaning it has for the OpenAI and Gemini bindings, and the cache reads and
+    writes also go to ``cached_prompt_tokens`` and ``cache_creation_tokens``,
+    as for the Anthropic binding. Without cache fields the counts are exactly
+    what Converse reported. A cache count Converse does not report is left out
+    so "provider did not say" stays distinguishable from "no hit".
+    """
+    counts = {
+        "prompt_tokens": usage.get("inputTokens", 0),
+        "completion_tokens": usage.get("outputTokens", 0),
+        "total_tokens": usage.get("totalTokens", 0),
+    }
+    cache_read = usage.get("cacheReadInputTokens")
+    cache_write = usage.get("cacheWriteInputTokens")
+    if cache_read is None and cache_write is None:
+        return counts
+    counts["prompt_tokens"] += (cache_read or 0) + (cache_write or 0)
+    counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+    if cache_read is not None:
+        counts["cached_prompt_tokens"] = cache_read
+    if cache_write is not None:
+        counts["cache_creation_tokens"] = cache_write
+    return counts
+
+
+_RETRYABLE_BEDROCK_ERRORS = (
+    BedrockRateLimitError,
+    BedrockConnectionError,
+    BedrockTimeoutError,
+)
+
+
+def _embed_retry_unspent(exc: BaseException) -> bool:
+    """``bedrock_embed``'s retry predicate: a retryable error not yet retried.
+
+    The Titan path retries each request on its own and marks the error that
+    exhausts it, so the batch-level ``@retry`` does not resend the batch.
+    """
+    return isinstance(exc, _RETRYABLE_BEDROCK_ERRORS) and not getattr(
+        exc, "_bedrock_retries_spent", False
+    )
+
+
+# ContentPolicyViolationError is deliberately absent from the retry predicate:
+# a moderation verdict is deterministic for a given prompt, so retrying re-buys
+# the same rejection at full price. It is raised after a successful (billed)
+# response and must surface after one attempt.
 @retry(
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=1, min=4, max=60),
@@ -213,6 +335,7 @@ async def bedrock_complete_if_cache(
     image_inputs: list[Any] | None = None,
     timeout: int | None = None,
     token_tracker: Any | None = None,
+    cache_system_prompt: bool = False,
     **kwargs,
 ) -> Union[str, AsyncIterator[str]]:
     """Call Amazon Bedrock Converse API with LightRAG-compatible shims.
@@ -238,6 +361,21 @@ async def bedrock_complete_if_cache(
     - ``endpoint_url`` overrides the default regional Bedrock endpoint. Pass
       ``None``, an empty string, or the sentinel ``DEFAULT_BEDROCK_ENDPOINT``
       to let the AWS SDK select its default endpoint.
+
+    Prompt caching note:
+    - ``cache_system_prompt=True`` appends a Converse ``cachePoint`` after the
+      system prompt, so a system prompt that is identical across calls (the
+      entity-extraction prompt is) is written once and read afterwards. Claude
+      models on Bedrock do not cache without a checkpoint. A prefix under the
+      model's minimum (512 to 4,096 tokens) is simply not cached; read
+      ``cached_prompt_tokens`` / ``cache_creation_tokens`` from the
+      ``token_tracker`` to verify.
+    - Off by default: a cache write costs more than a plain input token.
+    - Turn it on for the ``extract`` role only (on the API server,
+      ``EXTRACT_BEDROCK_LLM_CACHE_SYSTEM_PROMPT=true``). The query roles put
+      the retrieved context into the system prompt, so there every call pays
+      for a cache write that is almost never read. Turn it on only for a model
+      that supports Bedrock prompt caching.
 
     Timeout note:
     - ``timeout`` is in seconds and maps to botocore ``connect_timeout`` and
@@ -332,6 +470,8 @@ async def bedrock_complete_if_cache(
     # Define system prompt
     if system_prompt:
         args["system"] = [{"text": system_prompt}]
+        if cache_system_prompt:
+            args["system"].append({"cachePoint": {"type": "default"}})
 
     # Map and set up inference parameters
     inference_params_map = {
@@ -376,6 +516,8 @@ async def bedrock_complete_if_cache(
             # task cancellation, avoiding aiohttp "Unclosed connection" warnings.
             async with session.client("bedrock-runtime", **client_kwargs) as client:
                 event_stream = None
+                stop_reason = None
+                guardrail_verified = False
                 try:
                     # Make the API call
                     response = await client.converse_stream(**args, **kwargs)
@@ -392,18 +534,37 @@ async def bedrock_complete_if_cache(
                             text = delta.get("text")
                             if text:
                                 yield text
-                        elif "metadata" in event and token_tracker is not None:
-                            usage = event["metadata"].get("usage") or {}
-                            if usage:
-                                token_tracker.add_usage(
-                                    {
-                                        "prompt_tokens": usage.get("inputTokens", 0),
-                                        "completion_tokens": usage.get(
-                                            "outputTokens", 0
-                                        ),
-                                        "total_tokens": usage.get("totalTokens", 0),
-                                    }
+                        elif "messageStop" in event:
+                            # Usage arrives on the metadata event AFTER
+                            # messageStop, so a verdict is raised once the
+                            # stream ends, not here.
+                            stop_reason = (event["messageStop"] or {}).get("stopReason")
+                        elif "metadata" in event:
+                            metadata = event["metadata"] or {}
+                            usage = metadata.get("usage") or {}
+                            if token_tracker is not None and usage:
+                                token_tracker.add_usage(_converse_usage_counts(usage))
+                            if stop_reason == "guardrail_intervened":
+                                trace = metadata.get("trace") or {}
+                                guardrail = (
+                                    trace.get("guardrail", {})
+                                    if isinstance(trace, dict)
+                                    else {}
                                 )
+                                actions = _collect_guardrail_actions(guardrail)
+                                if _guardrail_blocked(actions):
+                                    raise _content_policy_violation(
+                                        stop_reason, actions
+                                    )
+                                guardrail_verified = True
+
+                    if stop_reason == "content_filtered":
+                        raise _content_policy_violation(stop_reason)
+                    if stop_reason == "guardrail_intervened" and not guardrail_verified:
+                        # Fail closed when no metadata event carried the
+                        # assessments: text already yielded must not be
+                        # presented as a usable answer without that proof.
+                        raise _content_policy_violation(stop_reason, [])
 
                 except Exception as e:
                     # Convert to appropriate exception type
@@ -442,11 +603,45 @@ async def bedrock_complete_if_cache(
             aws_secret_access_key=aws_secret_access_key,
             aws_session_token=aws_session_token,
             timeout=timeout,
+            sdk_retries=False,
         ),
     ) as bedrock_async_client:
         try:
             # Use converse for non-streaming responses
             response = await bedrock_async_client.converse(**args, **kwargs)
+
+            # A moderation verdict can arrive with no message content at all,
+            # so the stop reason and billed usage are read before the
+            # structure/content checks below, which would otherwise mask the
+            # verdict as a generic BedrockError("Invalid response structure")
+            # / empty-content error.
+            stop_reason = (
+                response.get("stopReason") if isinstance(response, dict) else None
+            )
+            usage = (response.get("usage") or {}) if isinstance(response, dict) else {}
+            if token_tracker is not None and usage:
+                token_tracker.add_usage(_converse_usage_counts(usage))
+
+            if stop_reason == "content_filtered":
+                # The model's Responsible-AI filter rejected the output.
+                # Raised whether or not text survived: flagged output must
+                # never be returned or cached as a complete answer.
+                raise _content_policy_violation(stop_reason)
+
+            if stop_reason == "guardrail_intervened":
+                trace = response.get("trace") or {}
+                guardrail = (
+                    trace.get("guardrail", {}) if isinstance(trace, dict) else {}
+                )
+                actions = _collect_guardrail_actions(guardrail)
+                if _guardrail_blocked(actions):
+                    # Fail closed: an intervention without proof of masking is
+                    # treated as a block. A trace that is absent, empty or
+                    # carries BLOCKED must not let the guardrail's canned
+                    # blocked message or unverified output look like an answer.
+                    raise _content_policy_violation(stop_reason, actions)
+                # Masked, nothing blocked: the content is a usable response
+                # (AWS documents ANONYMIZE as usable, not a block).
 
             # Validate response structure
             if (
@@ -469,19 +664,8 @@ async def bedrock_complete_if_cache(
             ]
             content = "".join(text_blocks) if text_blocks else None
 
-            stop_reason = response.get("stopReason")
             hit_context_limit = stop_reason == "model_context_window_exceeded"
             truncated = stop_reason == "max_tokens" or hit_context_limit
-
-            usage = response.get("usage") or {}
-            if token_tracker is not None and usage:
-                token_tracker.add_usage(
-                    {
-                        "prompt_tokens": usage.get("inputTokens", 0),
-                        "completion_tokens": usage.get("outputTokens", 0),
-                        "total_tokens": usage.get("totalTokens", 0),
-                    }
-                )
 
             if not content or content.strip() == "":
                 # Already a failure before this change; what was missing is the
@@ -499,7 +683,6 @@ async def bedrock_complete_if_cache(
                     if isinstance(block, dict)
                     and isinstance(block.get("reasoningContent"), dict)
                 )
-                usage = response.get("usage") or {}
                 diagnostics = format_response_diagnostics(
                     stopReason=stop_reason,
                     outputTokens=usage.get("outputTokens"),
@@ -572,17 +755,61 @@ async def bedrock_complete(
     return result
 
 
+async def _titan_embed_one(
+    client: Any,
+    model: str,
+    model_id: str,
+    text: str,
+    embedding_dim: int | None,
+) -> list[float]:
+    """Embed one text with a Titan model, raising a classified Bedrock error."""
+    try:
+        if "v2" in model_id:
+            request_body: dict[str, Any] = {
+                "inputText": text,
+                "embeddingTypes": ["float"],
+            }
+            if embedding_dim is not None:
+                request_body["dimensions"] = embedding_dim
+            body = json.dumps(request_body)
+        elif "v1" in model_id:
+            body = json.dumps({"inputText": text})
+        else:
+            raise BedrockError(f"Model {model} is not supported!")
+
+        response = await client.invoke_model(
+            modelId=model,
+            body=body,
+            accept="application/json",
+            contentType="application/json",
+        )
+
+        response_body = await response.get("body").json()
+
+        # Validate response structure
+        if not response_body or "embedding" not in response_body:
+            raise BedrockError(
+                f"Invalid embedding response structure for text: {text[:50]}..."
+            )
+
+        embedding = response_body["embedding"]
+        if not embedding:
+            raise BedrockError(f"Received empty embedding for text: {text[:50]}...")
+
+        return embedding
+
+    except Exception as e:
+        # Convert to appropriate exception type
+        _handle_bedrock_exception(e, "Bedrock embedding (amazon, text chunk)")
+
+
 @wrap_embedding_func_with_attrs(
     embedding_dim=1024, max_token_size=8192, model_name="amazon.titan-embed-text-v2:0"
 )
 @retry(
     stop=stop_after_attempt(5),
     wait=wait_exponential(multiplier=1, min=4, max=60),
-    retry=(
-        retry_if_exception_type(BedrockRateLimitError)
-        | retry_if_exception_type(BedrockConnectionError)
-        | retry_if_exception_type(BedrockTimeoutError)
-    ),
+    retry=retry_if_exception(_embed_retry_unspent),
     # Surface the last attempt's own exception rather than tenacity.RetryError.
     reraise=True,
 )
@@ -654,6 +881,7 @@ async def bedrock_embed(
             aws_secret_access_key=aws_secret_access_key,
             aws_session_token=aws_session_token,
             timeout=embedding_timeout(timeout),
+            sdk_retries=False,
         ),
     ) as bedrock_async_client:
         try:
@@ -672,50 +900,27 @@ async def bedrock_embed(
                 model_provider = model_parts[1]
 
             if model_provider == "amazon":
+                # Titan takes one text per request, and botocore's retries are
+                # off, so each request is retried on its own with this
+                # function's own policy: retrying the batch would resend the
+                # texts already embedded. The error that exhausts a request's
+                # retries is marked so that the batch is not retried as well.
+                request_retrying = bedrock_embed.func.retry.copy()
                 embed_texts = []
                 for text in texts:
                     try:
-                        if "v2" in model_id:
-                            request_body: dict[str, Any] = {
-                                "inputText": text,
-                                "embeddingTypes": ["float"],
-                            }
-                            if embedding_dim is not None:
-                                request_body["dimensions"] = embedding_dim
-                            body = json.dumps(request_body)
-                        elif "v1" in model_id:
-                            body = json.dumps({"inputText": text})
-                        else:
-                            raise BedrockError(f"Model {model} is not supported!")
-
-                        response = await bedrock_async_client.invoke_model(
-                            modelId=model,
-                            body=body,
-                            accept="application/json",
-                            contentType="application/json",
+                        embedding = await request_retrying(
+                            _titan_embed_one,
+                            bedrock_async_client,
+                            model,
+                            model_id,
+                            text,
+                            embedding_dim,
                         )
-
-                        response_body = await response.get("body").json()
-
-                        # Validate response structure
-                        if not response_body or "embedding" not in response_body:
-                            raise BedrockError(
-                                f"Invalid embedding response structure for text: {text[:50]}..."
-                            )
-
-                        embedding = response_body["embedding"]
-                        if not embedding:
-                            raise BedrockError(
-                                f"Received empty embedding for text: {text[:50]}..."
-                            )
-
-                        embed_texts.append(embedding)
-
-                    except Exception as e:
-                        # Convert to appropriate exception type
-                        _handle_bedrock_exception(
-                            e, "Bedrock embedding (amazon, text chunk)"
-                        )
+                    except _RETRYABLE_BEDROCK_ERRORS as e:
+                        e._bedrock_retries_spent = True
+                        raise
+                    embed_texts.append(embedding)
 
             elif model_provider == "cohere":
                 try:

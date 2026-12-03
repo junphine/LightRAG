@@ -460,9 +460,11 @@ class RedisKVStorage(BaseKVStorage):
                         f"[{self.workspace}] Connected to Redis for namespace {self.namespace}"
                     )
                     self._initialized = True
-            except Exception as e:
-                logger.error(f"[{self.workspace}] Failed to connect to Redis: {e}")
-                # Clean up on connection failure
+            except BaseException as e:
+                # BaseException, so a cancelled initialize() gives its pool
+                # reference back too; only a real failure is logged.
+                if isinstance(e, Exception):
+                    logger.error(f"[{self.workspace}] Failed to connect to Redis: {e}")
                 await self.close()
                 raise
 
@@ -1118,11 +1120,13 @@ class RedisDocStatusStorage(DocStatusStorage):
                 # and the basename source index all depend on it.
                 await self._rebuild_scheduling_sidecar()
                 self._initialized = True
-            except Exception as e:
-                logger.error(
-                    f"[{self.workspace}] Failed to connect to Redis for doc status: {e}"
-                )
-                # Clean up on connection failure
+            except BaseException as e:
+                # BaseException, so a cancelled initialize() gives its pool
+                # reference back too; only a real failure is logged.
+                if isinstance(e, Exception):
+                    logger.error(
+                        f"[{self.workspace}] Failed to connect to Redis for doc status: {e}"
+                    )
                 await self.close()
                 raise
 
@@ -1822,9 +1826,9 @@ class RedisDocStatusStorage(DocStatusStorage):
                 logger.error(f"[{self.workspace}] Error getting paginated docs: {e}")
                 return [], 0
 
-        # Sort documents using the separate sort key
+        # Break ties by document ID so changes in SCAN order don't move page boundaries.
         reverse_sort = sort_direction.lower() == "desc"
-        all_docs.sort(key=lambda x: x[2], reverse=reverse_sort)
+        all_docs.sort(key=lambda x: (x[2], x[0]), reverse=reverse_sort)
 
         # Remove sort key from tuples and keep only (doc_id, doc_status)
         all_docs = [(doc_id, doc_status) for doc_id, doc_status, _ in all_docs]
