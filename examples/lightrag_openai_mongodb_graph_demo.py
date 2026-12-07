@@ -50,8 +50,8 @@ async def create_embedding_function_instance():
         max_token_size=int(os.getenv("MAX_EMBED_TOKENS", "8192")),
         func=partial(
             openai_embed.func,  # Access the unwrapped function to avoid double EmbeddingFunc wrapping
-            model=os.getenv("EMBEDDING_MODEL", "bge-m3:latest"),
-            base_url=os.getenv("EMBEDDING_BINDING_HOST", "http://localhost:11434"),
+            model=os.getenv("EMBEDDING_MODEL", "bge-m3"),
+            base_url=os.getenv("EMBEDDING_BINDING_HOST", "http://localhost:7777"),
             api_key=os.getenv("EMBEDDING_BINDING_API_KEY", ""),
         ),
     )
