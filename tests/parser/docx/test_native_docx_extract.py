@@ -1160,3 +1160,174 @@ def test_empty_docx_file_reports_truncation(tmp_path) -> None:
     assert "Package not found" not in message
     assert "empty" in message
     assert str(docx_path) in message
+
+
+@pytest.mark.offline
+def test_smart_heading_view_swaps_shadow_labels_and_restore_puts_them_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The smart pass reads shadow labels; its texts get Word's label back.
+
+    Only a text that still opens with the shadow label is rewritten: one that
+    lost it keeps the shadow rendering instead of a guessed label.
+    """
+    from types import SimpleNamespace
+
+    from lightrag.parser.docx.parse_document import (
+        ParagraphRecord,
+        _restore_display_labels,
+        _smart_heading_view,
+    )
+    from lightrag.parser.docx.smart_heading import nlp
+    from lightrag.parser.docx.smart_heading.heading_flow import HeadingDecision
+
+    # The numbering veto consults spaCy twice; neither answer vetoes here.
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _text: None)
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
+
+    def numbered(label: str, shadow: str | None, title: str) -> ParagraphRecord:
+        return ParagraphRecord(
+            kind="para",
+            text=f"{label} {title}",
+            full_text_raw=f"{label} {title}\nraw tail",
+            label=label,
+            shadow_label=shadow,
+        )
+
+    records = [
+        numbered("일.", "1.", "추진 배경"),
+        numbered("1.이", "1.2", "세부 현황"),
+        numbered("가.", None, "개요"),
+        numbered("삼.", "3.", "목차 항목"),
+        numbered("사.", "4.", "변형"),
+        # lvlText=" %1.": the read pass strips the text, not the label.
+        ParagraphRecord(kind="para", text="오. 공백", label=" 오.", shadow_label=" 5."),
+        # A shadow label that reads as no numbering in decimal either: the
+        # record keeps Word's label, so a title block or a merge that copies
+        # its text has nothing to restore.
+        numbered("제일차", "제1차", "Annual Report"),
+        # lvlText="제%1장" reads as a chapter label once shadowed.
+        numbered("제이장", "제2장", "총칙"),
+        # lvlText="%1年度": a number the smart pass vetoes as a date phrase
+        # is no numbered line either.
+        ParagraphRecord(kind="para", text="일年度 보고", label="일", shadow_label="1"),
+    ]
+    # A Hangul letter shadow reads as a letter, never as Roman "i".
+    letter = ParagraphRecord(
+        kind="para",
+        text="자. 세부 현황",
+        label="자.",
+        shadow_label="i.",
+        numbering_format="ganada",
+        letter_shadow_source=("10", 1),
+    )
+    records.append(letter)
+    view = _smart_heading_view(records)
+
+    assert [rec.text for rec in view] == [
+        "1. 추진 배경",
+        "1.2 세부 현황",
+        "가. 개요",
+        "3. 목차 항목",
+        "4. 변형",
+        "5. 공백",
+        "제일차 Annual Report",
+        "제2장 총칙",
+        "일年度 보고",
+        "i. 세부 현황",
+    ]
+    assert view[-1].numbering_format == "lowerLetter"
+    assert all(rec.numbering_format is None for rec in view[:-1])
+    assert letter.numbering_format == "ganada"
+    assert view[0].full_text_raw == "1. 추진 배경\nraw tail"
+    assert view[2] is records[2]
+    assert view[6] is records[6]
+    assert view[8] is records[8]
+    assert records[0].text == "일. 추진 배경"  # the originals are untouched
+
+    result = SimpleNamespace(
+        decisions={
+            # A merge appended an unnumbered continuation line.
+            0: HeadingDecision(record_index=0, text=view[0].text + "\n계속"),
+            1: HeadingDecision(record_index=1, text=view[1].text),
+            2: HeadingDecision(record_index=2, text=view[2].text),
+            # No longer opens with the shadow label: left as it is.
+            4: HeadingDecision(record_index=4, text="변형된 제목"),
+            5: HeadingDecision(record_index=5, text=view[5].text),
+            # Not shadowed, so a text that happens to open with the shadow
+            # label is not rewritten.
+            6: HeadingDecision(record_index=6, text="제1차 Annual Report"),
+            7: HeadingDecision(record_index=7, text=view[7].text),
+        },
+        toc_kept_text={3: "3. 목차 항목"},
+    )
+    _restore_display_labels(records, result)
+
+    assert {i: d.text for i, d in result.decisions.items()} == {
+        0: "일. 추진 배경\n계속",
+        1: "1.이 세부 현황",
+        2: "가. 개요",
+        4: "변형된 제목",
+        5: "오. 공백",
+        6: "제1차 Annual Report",
+        7: "제이장 총칙",
+    }
+    assert result.toc_kept_text == {3: "삼. 목차 항목"}
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    ("beside", "expected"),
+    [
+        # A Latin letter label is a second EnAlpha source; a decimal shadow
+        # in the same document is still taken.
+        pytest.param(
+            [
+                ("a. 상위 항목", "", None, "lowerLetter", None),
+                ("일. 추진 배경", "일.", "1.", None, None),
+            ],
+            ["a. 상위 항목", "1. 추진 배경", "자. 세부 현황"],
+            id="latin-series",
+        ),
+        pytest.param(
+            [("가. 상위", "가.", "a.", "ganada", ("10", 0))],
+            ["가. 상위", "자. 세부 현황"],
+            id="two-list-levels",
+        ),
+        pytest.param(
+            [("차. 세부", "차.", "j.", "ganada", ("10", 1))],
+            ["j. 세부", "i. 세부 현황"],
+            id="one-list-level",
+        ),
+    ],
+)
+def test_smart_heading_view_takes_letter_shadows_from_one_source(
+    beside, expected, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every letter shadow reads as EnAlpha, one series: the view takes them
+    only when they all come from one list level and no other label reads as
+    EnAlpha; otherwise the Hangul labels stay as they are."""
+    from lightrag.parser.docx.parse_document import (
+        ParagraphRecord,
+        _smart_heading_view,
+    )
+    from lightrag.parser.docx.smart_heading import nlp
+
+    monkeypatch.setattr(nlp, "leading_entity_label", lambda _text: None)
+    monkeypatch.setattr(nlp, "token_following_leading_number", lambda _text: None)
+
+    records = [
+        ParagraphRecord(
+            kind="para",
+            text=text,
+            label=label,
+            shadow_label=shadow,
+            numbering_format=fmt,
+            letter_shadow_source=source,
+        )
+        for text, label, shadow, fmt, source in [
+            *beside,
+            ("자. 세부 현황", "자.", "i.", "ganada", ("10", 1)),
+        ]
+    ]
+    assert [rec.text for rec in _smart_heading_view(records)] == expected

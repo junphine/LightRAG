@@ -395,7 +395,18 @@ back for the next flush. `query` and `client_storage` see only data already
 materialized — unflushed pending data is intentionally not queryable.
 
 A flush failure (embedding error, count mismatch, or save IO error) raises
-through `index_done_callback`; the pending buffer is preserved. If only the save
+through `index_done_callback`; the pending buffer is preserved. The flush embeds
+in `embedding_batch_num` batches, concurrently, through
+`BaseVectorStorage._embed_pending_batches` (shared by all seven vector
+backends): a batch that succeeds caches its vectors on its pending docs even
+when another batch fails, and then the first failure is raised. Nothing is
+materialized by a failed flush, and the next one embeds only the docs still
+without a vector — so a flush larger than a provider's per-minute quota makes
+progress across retries instead of re-embedding everything each time. The raised error is `PendingEmbeddingError` (from the first failed batch's error), which tells the pipeline that this flush may be re-run. A batch
+whose vector count differs from its texts is a failure of that batch only. The
+cached vectors live only as long as the buffer: the pipeline's batch abort
+discards them with it (*Transient flush failures* in
+[PipelineConcurrencyContract.md](PipelineConcurrencyContract.md)). If only the save
 failed, the flushed docs have moved into the `_unsaved_upserts` redo log (record
 + cached vector) and the dirty flag stays `True`: a later commit or `finalize`
 reloads whatever another writer committed meanwhile and replays the logged rows
@@ -815,9 +826,12 @@ Because nothing here can discard an uncommitted write, neither class carries a
   namespace: `LightRAG.aclear_cache` states the contract but does not take the
   reservation, and the only REST path to it is `DELETE
   /documents?clear_llm_cache=true`, which runs inside the destructive
-  reservation. A standalone cache-clearing endpoint is what this rules out —
-  clearing mid-ingestion wipes the extraction rows in-flight chunks already
-  paid for.
+  reservation. A standalone endpoint that drops the whole cache is what this
+  rules out — clearing mid-ingestion wipes the extraction rows in-flight
+  chunks already paid for. `DELETE /documents/query_cache` is not a `drop`:
+  it deletes only the `query` / `keywords` rows, which no chunk references,
+  and commits through the ordered pair (see *LLM extraction cache
+  reachability* in `PurgeRecoveryContract.md`).
 * `upsert` / `delete` invoked from non-pipeline admin flows (cache management,
   etc.) — safe under the shared-lock model, but consumers should still respect
   the pipeline gate to avoid interleaving with batched ingest work.

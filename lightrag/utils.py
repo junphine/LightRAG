@@ -62,6 +62,7 @@ from lightrag.constants import (
     VALID_SOURCE_IDS_LIMIT_METHODS,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
     PARSED_DIR_NAME,
+    DEFAULT_TOKENIZER_DIR,
     DEFAULT_GLOBAL_SLOT_POLL_MIN,
     DEFAULT_GLOBAL_SLOT_POLL_DEFERRED_MAX,
     DEFAULT_GLOBAL_SLOT_DRAIN_LIMIT,
@@ -287,6 +288,8 @@ def validate_file_path_security(file_path_str: str, base_dir: Path) -> Optional[
             may not exist; the caller decides what "inside but absent" means.
     """
     if not file_path_str or not file_path_str.strip():
+        return None
+    if "\x00" in file_path_str:
         return None
 
     try:
@@ -693,8 +696,55 @@ class TokenCounter(Protocol):
     def count(self, text: str) -> int: ...
 
 
+class _HuggingFaceTokenCounter:
+    """Count one model input using a local tokenizer.json, including special tokens.
+
+    ``path`` is the file, or a directory holding ``tokenizer.json``. A relative
+    path is a name under ``$TOKENIZER_DIR/hf/`` (default ``./tokenizers/hf/``),
+    never under the working directory, so one ``.env`` serves a host run and a
+    container whose compose file sets ``TOKENIZER_DIR`` to the mounted path.
+    """
+
+    def __init__(self, path: str):
+        try:
+            from tokenizers import Tokenizer as HFTokenizer
+        except ImportError as exc:
+            raise ImportError(
+                "Install lightrag-hku[hf-tokenizer] to use an hf: embedding tokenizer."
+            ) from exc
+
+        spec = path
+        if not os.path.isabs(path):
+            root = os.path.expanduser(
+                os.getenv("TOKENIZER_DIR") or DEFAULT_TOKENIZER_DIR
+            )
+            path = os.path.abspath(os.path.join(root, "hf", path))
+        if os.path.isdir(path):
+            path = os.path.join(path, "tokenizer.json")
+        self.path = path
+        try:
+            self._tokenizer = HFTokenizer.from_file(path)
+        except Exception as exc:
+            # The Rust binding reports both I/O and JSON errors as Exception.
+            raise ValueError(
+                f"Cannot load embedding tokenizer hf:{spec} at {path}: {exc}"
+            ) from exc
+        self._tokenizer.no_truncation()
+        self._tokenizer.no_padding()
+
+    def count(self, text: str) -> int:
+        return len(self._tokenizer.encode(text, add_special_tokens=True))
+
+    def __deepcopy__(self, memo):
+        # Configuration is fixed before publication. Share the read-only vocabulary
+        # when LightRAG copies its configuration for storage backends.
+        return self
+
+
 def describe_token_counter(counter: Any) -> str:
     """A short name for a tokenizer or token counter, for log lines."""
+    if isinstance(counter, _HuggingFaceTokenCounter):
+        return f"hf:{counter.path}"
     if isinstance(counter, TiktokenTokenizer):
         encoding_name = getattr(counter.tokenizer, "name", None)
         if isinstance(encoding_name, str):
@@ -759,6 +809,8 @@ class EmbeddingFunc:
           normalizes the output to one vector per input.
         - An empty input list may return any empty array, including a bare
           ``np.array([])``.
+        - Every component must be finite: a NaN or infinite value fails the
+          call, and with it the indexing batch or the query that made it.
 
     Args:
         embedding_dim: Expected dimension of the embeddings(For dimension checking and workspace data isolation in vector DB)
@@ -797,8 +849,9 @@ class EmbeddingFunc:
     ) -> TokenCounter:
         """Return the counter for the embedding limit; first match wins.
 
-        Order: the explicit ``tokenizer`` (a ``tiktoken:<encoding>`` or
-        ``tiktoken-model:<model>`` spec, or a counter object), the tiktoken
+        Order: the explicit ``tokenizer`` (a ``tiktoken:<encoding>``,
+        ``tiktoken-model:<model>``, or ``hf:<tokenizer.json or its directory>`` spec, or a
+        counter object), the tiktoken
         encoding of ``model_name``, ``content_tokenizer``, then ``cl100k_base``.
         An invalid spec raises ``ValueError``.
 
@@ -819,6 +872,8 @@ class EmbeddingFunc:
                 return TiktokenTokenizer(encoding_name=value), "explicit spec"
             if kind == "tiktoken-model" and value:
                 return TiktokenTokenizer(value), "explicit spec"
+            if kind == "hf" and value:
+                return _HuggingFaceTokenCounter(value), "explicit spec"
             raise ValueError(f"Invalid embedding tokenizer spec: {self.tokenizer!r}")
         if self.tokenizer is not None:
             return self.tokenizer, "explicit counter"
@@ -867,10 +922,11 @@ class EmbeddingFunc:
         prefix; each ``token_count`` includes it.
         """
         tokenizer = self.resolve_tokenizer()
-        if isinstance(tokenizer, Tokenizer) and not self.document_prefix:
+        prefix = self._token_prefix("document")
+        if isinstance(tokenizer, Tokenizer) and not prefix:
             return tokenizer.split_by_token_limit(text, limit, overlap_tokens)
         return Tokenizer._split_by_token_count(
-            text, limit, overlap_tokens, self.count_tokens
+            text, limit, overlap_tokens, lambda piece: tokenizer.count(prefix + piece)
         )
 
     def truncate_by_token_limit(
@@ -1139,6 +1195,47 @@ class EmbeddingFunc:
                 f"{expected_dim} but got {result.shape[1]} (shape={result.shape})."
             )
 
+        # A NaN or infinite component is rejected like a shape mismatch.
+        # NanoVectorDBStorage would store it and rank the row FIRST for every
+        # query (NaN sorts last in argsort and no threshold filters it), and
+        # a query vector carrying one scores every row NaN. PGVectorStorage
+        # refuses it at write time and Faiss drops it at search time; the
+        # check makes every backend fail the same way. A non-numeric
+        # dtype (e.g. object) is checked through the float conversion the
+        # backends apply, which turns a None component into NaN.
+        values = np.asarray(result)
+        if values.dtype.kind not in "biufc":
+            values = values.astype(np.float64)
+        finite = np.isfinite(values)
+        if not finite.all():
+            bad_indices = np.flatnonzero((~finite).any(axis=1)).tolist()
+            bad_rows = len(bad_indices)
+            # Name the inputs: storages embed several documents' texts in one
+            # batch, so the count alone does not say which document to fix.
+            shown = bad_indices[:3]
+            located = f"at batch position(s) {shown}"
+            if bad_rows > len(shown):
+                located += f" and {bad_rows - len(shown)} more"
+            if expected_vectors is not None:
+                # One short preview only: enough to recognize the document,
+                # without copying more of its text into the log.
+                first = bad_indices[0]
+                located += (
+                    f". Input text at position {first} starts with "
+                    f"{str(input_batch[first])[:40]!r}"
+                )
+            logger.error(
+                f"Embedding result contains NaN or infinite values in "
+                f"{bad_rows} of {result.shape[0]} vector(s), {located}. The "
+                f"model or endpoint produced an invalid embedding (a "
+                f"half-precision overflow is a common cause); the call fails "
+                f"rather than store or search with it."
+            )
+            raise ValueError(
+                f"Embedding result contains non-finite values in {bad_rows} "
+                f"of {result.shape[0]} vector(s)."
+            )
+
         return result
 
 
@@ -1368,6 +1465,17 @@ def parse_cache_key(cache_key: str) -> tuple[str, str, str] | None:
     if len(parts) == 3:
         return parts[0], parts[1], parts[2]
     return None
+
+
+def cache_key_has_type(cache_key: str, cache_types: set[str]) -> bool:
+    """Whether ``cache_key`` parses as a cache key with a type in ``cache_types``.
+
+    The one selection rule for "rows of these cache types": a key that does not
+    parse never matches. Backends that filter server-side (PG, Mongo) must
+    reproduce exactly this.
+    """
+    parsed = parse_cache_key(cache_key)
+    return parsed is not None and parsed[1] in cache_types
 
 
 # Custom exception classes
