@@ -109,6 +109,7 @@ async def print_stream(stream):
 async def initialize_rag():
     #chunking_func = load_and_resolve_chunker('recursive_character')
     rag = LightRAG(
+        workspace='chinese',
         working_dir=WORKING_DIR,
         kv_storage=os.getenv("LIGHTRAG_KV_STORAGE", "JsonKVStorage"),
         graph_storage=os.getenv("LIGHTRAG_GRAPH_STORAGE", "NetworkXStorage"),
@@ -129,8 +130,8 @@ async def initialize_rag():
             max_token_size=int(os.getenv("MAX_EMBED_TOKENS", "8192")),
             func=partial(
                 openai_embed.func,  # Access the unwrapped function to avoid double EmbeddingFunc wrapping
-                model=os.getenv("EMBEDDING_MODEL", "bge-m3:latest"),
-                base_url=os.getenv("EMBEDDING_BINDING_HOST", "http://localhost:11434"),
+                model=os.getenv("EMBEDDING_MODEL", "bge-m3"),
+                base_url=os.getenv("EMBEDDING_BINDING_HOST", "http://localhost:7777"),
                 api_key=os.getenv("EMBEDDING_BINDING_API_KEY", ""),
             ),
         ),

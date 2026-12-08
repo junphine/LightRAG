@@ -3253,7 +3253,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 logger.debug("All storages finalized successfully")
 
             self._storages_status = StoragesStatus.FINALIZED
-        await self._shutdown_model_queues()
+        await self._shutdown_embedding_queue()
 
     async def get_graph_labels(self):
         text = await self.chunk_entity_relation_graph.get_all_labels()
