@@ -4,6 +4,7 @@ ABOUTME: Resolves automatic numbering labels from DOCX documents
 ABOUTME: Parses numbering.xml and computes rendered number strings
 """
 
+import re
 import zipfile
 from defusedxml import ElementTree as ET
 from typing import Dict
@@ -13,6 +14,9 @@ from lightrag.utils import logger
 from .ooxml import is_on
 
 NSMAP = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+
+#: lvlText of a dotted compound label once its empty placeholders are gone.
+_DOTTED_COMPOUND_TEMPLATE = re.compile(r"\s*%[1-9](?:\.%[1-9])+\.?\s*")
 
 
 def _parse_lvl_restart(lvl, ilvl: int) -> tuple[int | None, bool]:
@@ -40,6 +44,8 @@ def _parse_lvl_restart(lvl, ilvl: int) -> tuple[int | None, bool]:
 
 # Hangul readings of the ideographs ``_to_chinese`` emits (koreanCounting).
 _SINO_KOREAN_READINGS = str.maketrans("一二三四五六七八九十", "일이삼사오육칠팔구십")
+# ASCII digits -> their full-width forms (decimalFullWidth).
+_FULLWIDTH_DIGITS = str.maketrans("0123456789", "０１２３４５６７８９")
 # Native Korean number words (koreanLegal), indexed by digit; 0 is empty.
 _KOREAN_LEGAL_ONES = ("", *"하나 둘 셋 넷 다섯 여섯 일곱 여덟 아홉".split())
 _KOREAN_LEGAL_TENS = ("", *"열 스물 서른 마흔 쉰 예순 일흔 여든 아흔".split())
@@ -73,6 +79,16 @@ class NumberingResolver:
     # (not chineseCounting), which is why both are mapped here.
     FORMAT_CONVERTERS = {
         "decimal": lambda n: str(n),
+        # The other decimal spellings (ECMA-376 17.18.59): decimalZero pads
+        # to two digits (01 ... 09, 10), decimalFullWidth / decimalFullWidth2
+        # write each digit full width (U+FF10..U+FF19, as Japanese and
+        # Chinese templates do), decimalHalfWidth is plain decimal. Each
+        # renders any count, 0 included. Smart heading reads the first three
+        # in plain decimal (SHADOW_DECIMAL_FORMATS).
+        "decimalZero": lambda n: f"{n:02d}",
+        "decimalFullWidth": lambda n: str(n).translate(_FULLWIDTH_DIGITS),
+        "decimalFullWidth2": lambda n: str(n).translate(_FULLWIDTH_DIGITS),
+        "decimalHalfWidth": lambda n: str(n),
         # Word repeats a letter after each alphabet: a...z, aa...zz, aaa...
         "lowerLetter": lambda n: NumberingResolver._to_alpha(n),
         "upperLetter": lambda n: NumberingResolver._to_alpha(n).upper(),
@@ -183,18 +199,36 @@ class NumberingResolver:
     #: results for them are unchanged. ganada / chosung are not here: a
     #: decimal shadow would repeat the parent level's "1." and merge the two
     #: levels; they have :attr:`SHADOW_LETTER_FORMATS` instead.
+    #: decimalZero and the full-width decimals are here for the same reason:
+    #: they rendered as plain decimal before they had converters, and only a
+    #: shadowed format counts as a number leading a compound label, so
+    #: without one 01.b would read as its parent's 01. instead of as 1.2.
+    #: One accepted difference: where the homophone veto rejects the decimal
+    #: reading (spaCy tags 2.2.1 基础设施层), ``_shadow_text`` keeps Word's
+    #: label, and unlike a Hangul one 02.02.01 / ２.２.１ still reads as
+    #: numbering. An automatic label is real numbering, so this only removes
+    #: a level gap the decimal reading leaves.
     SHADOW_DECIMAL_FORMATS = frozenset(
-        {"koreanCounting", "koreanDigital", "koreanDigital2", "koreanLegal"}
+        {
+            "koreanCounting",
+            "koreanDigital",
+            "koreanDigital2",
+            "koreanLegal",
+            "decimalZero",
+            "decimalFullWidth",
+            "decimalFullWidth2",
+        }
     )
 
     #: numFmts smart heading detection reads as lowerLetter, and only in a
-    #: dotted single-placeholder label (lvlText "%N.": 가. reads as a.,
-    #: ㄱ. as a.). The rules a change must keep:
+    #: single-placeholder label of one of the three forms Korean outlines use
+    #: (lvlText "%N.", "%N)" or "(%N)": 가. reads as a., 가) as a), (가) as
+    #: (a), ㄱ. as a.). The rules a change must keep:
     #:
-    #: - Dotted only. 가) / (가) would share EnSingleParen / EnDoubleParen with
-    #:   1) / (1). Series grouping keeps digit and letter markers apart
-    #:   (``NumberingClassification.series_key``), which reading those forms
-    #:   needs, but they are not read yet.
+    #: - These three forms only. 가) and (가) share EnSingleParen /
+    #:   EnDoubleParen with 1) and (1); series grouping keeps their letter
+    #:   and digit markers apart (``NumberingClassification.series_key``),
+    #:   which is what lets them be read at all.
     #: - The shadow follows the counter, not Word's 14-letter cycle: item 15
     #:   shows 가. in Word and reads as o., so it is not taken for item 1.
     #: - The shadow stops at lowerLetter's 78: past it :meth:`_to_alpha`
@@ -203,21 +237,19 @@ class NumberingResolver:
     #: - The smart pass must also read the record's format as lowerLetter
     #:   (``parse_document._smart_heading_view``); otherwise i. / v. / x. are
     #:   promoted to Roman numerals beside a Roman heading such as Ⅰ.
-    #: - One source per document. The smart pass groups EnAlpha labels by
-    #:   style key alone, so every EnAlpha label is one series: a.-parents over
-    #:   가.-children, 가. over ㄱ., or 가. at two list levels would collapse
-    #:   into one level. A letter shadow is therefore taken only when every
-    #:   letter-shadowed label comes from one list level
-    #:   (:attr:`last_letter_shadow_source`) and no other label reads as
-    #:   EnAlpha (``parse_document._letter_shadows_allowed``); otherwise the
-    #:   Hangul labels stay unread, as before they had a shadow.
+    #: - One source per letter series. A letter shadow reads as a. / a) / (a)
+    #:   whatever it came from, so a.-parents over 가.-children, 가. over ㄱ.,
+    #:   or 가) at two list levels would collapse into one series and one
+    #:   level. A letter shadow is therefore taken only when every
+    #:   letter-shadowed label of its series (the shadow's ``series_key``:
+    #:   the dotted, the single-paren and the double-paren letters are three)
+    #:   comes from one list level (:attr:`last_letter_shadow_source`) and
+    #:   no other label reads in that series
+    #:   (``parse_document._allowed_letter_shadows``); otherwise that
+    #:   series' Hangul labels stay unread, as before they had a shadow.
     #:
-    #: Accepted residue: 가) / (가) stay mis-levelled as before, and a 가.
-    #: that now holds its own level moves every deeper level down by one, so
-    #: in a six-level mixed outline such a label can pass level 9 and fall to
-    #: body (``heading_flow.clamp_deep_levels``, counted in
-    #: ``smart_clamp_demotions``). It heals when the parenthesized forms are
-    #: read.
+    #: Accepted residue: where a series falls back, its labels stay
+    #: mis-levelled as before they had a shadow.
     SHADOW_LETTER_FORMATS = frozenset({"ganada", "chosung"})
 
     #: numFmts whose converter renders from 1 upward and degrades to the decimal
@@ -227,11 +259,16 @@ class NumberingResolver:
     #: and, like the upper bound, must be RECORDED rather than silent.
     #:
     #: Derived by exclusion so a newly mapped numFmt is covered by default: only
-    #: decimal / bullet / none render any count faithfully and are left out. A
-    #: future converter that genuinely renders 0 must be excluded here too — the
-    #: derivation errs toward a spurious warning rather than a silent wrong label.
+    #: the decimal family, bullet and none render any count faithfully and are
+    #: left out. A future converter that genuinely renders 0 must be excluded
+    #: here too — the derivation errs toward a spurious warning rather than a
+    #: silent wrong label.
     POSITIVE_DOMAIN_FORMATS = frozenset(FORMAT_CONVERTERS) - {
         "decimal",
+        "decimalZero",
+        "decimalFullWidth",
+        "decimalFullWidth2",
+        "decimalHalfWidth",
         "bullet",
         "none",
     }
@@ -246,9 +283,20 @@ class NumberingResolver:
         self.counters: Dict[
             str, Dict[int, int]
         ] = {}  # numId -> {ilvl -> current_count}
+        # numId -> the list it numbers in: the first numId of a run of
+        # numIds that continue one another's counters (see the merge in
+        # get_label). Two numIds of one abstractNum that do not continue
+        # each other (a table between them) are two lists.
+        self.list_of_num: Dict[str, str] = {}
         self.start_overrides: Dict[
             str, Dict[int, int]
         ] = {}  # numId -> {ilvl -> start_value}
+        # numIds whose w:startOverride restart has happened (see get_label).
+        self.restarted_nums: set[str] = set()
+        # numId -> {ilvl -> number shown for that level in deeper labels} when
+        # it differs from the counter (a parent the restart skipped over).
+        # Every write of a counter clears its entry, so none outlives it.
+        self.shown_counts: Dict[str, Dict[int, int]] = {}
         self.style_numpr: Dict[
             str, dict
         ] = {}  # styleId -> {numId, ilvl} from styles.xml
@@ -262,14 +310,27 @@ class NumberingResolver:
         # get_label call, so a reader never sees an earlier paragraph's value.
         self.last_label_format: str | None = None
         # The label as smart heading reads it: SHADOW_DECIMAL_FORMATS
-        # placeholders in decimal, a dotted SHADOW_LETTER_FORMATS label in
-        # lowerLetter. None when no placeholder was shadowed. Reset with
-        # last_label_format.
+        # placeholders in decimal, a SHADOW_LETTER_FORMATS label in
+        # lowerLetter, and a compound label that leads with a number and has
+        # any non-decimal placeholder all in decimal. None when no
+        # placeholder was shadowed. Reset with last_label_format.
         self.last_shadow_label: str | None = None
         # (abstractNumId, level) of the placeholder a SHADOW_LETTER_FORMATS
         # shadow rendered, None for any other label: which list level the
         # letter series comes from. Reset with last_label_format.
         self.last_letter_shadow_source: tuple[str, int] | None = None
+        # (list, level) of a numbered paragraph's own list level, the list
+        # named as in list_of_num, None for a paragraph in no list (its label
+        # may render empty); and whether
+        # last_shadow_label is a compound shadow (all placeholders in
+        # decimal). The caller judges compound shadows by the document's
+        # lists. Reset with last_label_format.
+        self.last_list_level: tuple[str, int] | None = None
+        self.last_shadow_is_compound = False
+        # For a compound shadow, the shadow the label would have without it
+        # (None when no placeholder is shadowed then): what the caller falls
+        # back to when it leaves the compound shadow out.
+        self.last_plain_shadow_label: str | None = None
         # numFmt values this resolver cannot render, collected the first time
         # each is hit. An unknown numFmt is a legitimate OOXML value we simply
         # do not implement (not corruption), so the label still degrades to
@@ -593,6 +654,21 @@ class NumberingResolver:
           deeper level (``1.1..1.``); a larger ``N`` never restarts. Word
           ignores the element inside ``w:lvlOverride/w:lvl``. WPS Office
           differs: it renders ``N`` equal to ``i`` as the default.
+        - ``w:startOverride`` (Word's "Restart numbering" writes a new numId
+          carrying one) counts only when the numId overrides level 0; a
+          numId overriding deeper levels alone numbers as if it had none.
+          It restarts the list once, at the numId's first paragraph on an
+          overridden level, and only from that level down: a merged numId's
+          earlier items continue the shared counters (``1. 1.1.`` then the
+          new numId ``1.2.`` then ``5.``), a skipped parent shows its
+          abstract start until then (``1.1. 5. 5.1.``), and a level above
+          the restart keeps counting (overrides 5/7, first item at level 1:
+          ``1.7.`` then ``2.``). A parent the restart itself skips counts
+          from its override but shows its abstract start (overrides 5/7,
+          standalone, first item at level 1: ``1.7. 1.8. 6.``). Afterwards
+          the overrides are the numId's start values (``5. 5.7. 6. 6.7.``,
+          and a skipped level 1: ``5. 5.7.1. 5.8.``), and switching back to
+          the original numId continues the restarted count (``1. 1. 2. 3.``).
 
         By design, not from Word: a direct ilvl that is not an integer or lies
         outside 0-8 yields no label. It does not fall back to the style's
@@ -610,6 +686,9 @@ class NumberingResolver:
         self.last_label_format = None
         self.last_shadow_label = None
         self.last_letter_shadow_source = None
+        self.last_list_level = None
+        self.last_shadow_is_compound = False
+        self.last_plain_shadow_label = None
         try:
             pPr = para_element.find(f"{{{NSMAP['w']}}}pPr")
             if pPr is None:
@@ -694,6 +773,7 @@ class NumberingResolver:
             # When consecutive paragraphs have different numId but same abstractNumId,
             # Word continues the numbering sequence rather than restarting.
             # This happens regardless of whether the numId is new or style matches.
+            # w:startOverride restarts it as the docstring states.
 
             if (
                 self.last_numId is not None
@@ -703,23 +783,45 @@ class NumberingResolver:
             ):
                 # Merge: copy previous numId's counter to current numId
                 self.counters[num_id] = self.counters[self.last_numId].copy()
+                self.shown_counts[num_id] = dict(
+                    self.shown_counts.get(self.last_numId, {})
+                )
+                self.list_of_num[num_id] = self.list_of_num.get(
+                    self.last_numId, self.last_numId
+                )
 
             # Initialize/update counter
             if num_id not in self.counters:
                 self.counters[num_id] = {}
 
+            # w:startOverride counts only on a numId that overrides level 0.
+            # Its restart happens once, at the numId's first paragraph on an
+            # overridden level; from then on the overrides are the numId's
+            # start values.
+            overrides = self.start_overrides.get(num_id, {})
+            if 0 not in overrides:
+                overrides = {}
+            restarting = ilvl in overrides and num_id not in self.restarted_nums
+            if restarting:
+                self.restarted_nums.add(num_id)
+                for k in [k for k in self.counters[num_id] if k >= ilvl]:
+                    del self.counters[num_id][k]
+                if ilvl == 0:
+                    self.list_of_num[num_id] = num_id
+            if num_id not in self.restarted_nums:
+                overrides = {}
+
             # Initialize all parent levels if not present (for deep nested
             # numbering). They count as used, as in Word: see the docstring.
+            shown = self.shown_counts.setdefault(num_id, {})
             for i in range(ilvl):
                 if i not in self.counters[num_id] and i in levels:
-                    # Use startOverride if exists, otherwise use abstractNum's start value
-                    if (
-                        num_id in self.start_overrides
-                        and i in self.start_overrides[num_id]
-                    ):
-                        self.counters[num_id][i] = self.start_overrides[num_id][i]
-                    else:
-                        self.counters[num_id][i] = levels[i]["start"]
+                    self.counters[num_id][i] = overrides.get(i, levels[i]["start"])
+                    shown.pop(i, None)
+                    # A parent skipped by the restart counts from its
+                    # override but shows its abstract start.
+                    if restarting and i in overrides:
+                        shown[i] = levels[i]["start"]
 
             # Reset the deeper levels this item restarts: every one by
             # default; one with w:lvlRestart N only when ilvl < N (0 = never).
@@ -729,15 +831,9 @@ class NumberingResolver:
                     self.counters[num_id].pop(i, None)
 
             # Initialize current level if needed
+            shown.pop(ilvl, None)
             if ilvl not in self.counters[num_id]:
-                # Use startOverride if exists, otherwise use abstractNum's start value
-                if (
-                    num_id in self.start_overrides
-                    and ilvl in self.start_overrides[num_id]
-                ):
-                    self.counters[num_id][ilvl] = self.start_overrides[num_id][ilvl]
-                else:
-                    self.counters[num_id][ilvl] = levels[ilvl]["start"]
+                self.counters[num_id][ilvl] = overrides.get(ilvl, levels[ilvl]["start"])
             else:
                 self.counters[num_id][ilvl] += 1
 
@@ -749,6 +845,9 @@ class NumberingResolver:
                 if levels[ilvl].get("hidden")
                 else self._format_label(num_id, ilvl, levels)
             )
+            # The list level holds even when the label renders empty (a
+            # hidden level, numFmt none): the paragraph is still in the list.
+            self.last_list_level = (self.list_of_num.get(num_id, num_id), ilvl)
 
             # Update tracking state for next paragraph
             self.last_numId = num_id
@@ -782,23 +881,37 @@ class NumberingResolver:
             shadow = lvl_text
             shadowed = False
             letter_source: tuple[str, int] | None = None
+            # The all-decimal rendering, for a mixed compound label (below),
+            # and the template less its empty placeholders.
+            decimal_shadow = lvl_text
+            rendered_template = lvl_text
+            rendered = 0
+            non_decimal = False
+            compound = False
+            plain_shadow: str | None = None
             current_is_lgl = levels[ilvl].get("isLgl", False)
             # numFmt of the leftmost placeholder that actually substituted a
             # NON-EMPTY token, by its position in the ORIGINAL template
             # (earlier substitutions shift offsets in `result`).
             leading_fmt: str | None = None
             leading_pos: int | None = None
+            # Whether the smart pass reads that level's own label as a number.
+            leading_decimal = False
 
             for i in range(ilvl + 1):
                 if levels.get(i, {}).get("hidden"):
                     # A level Word hides renders empty in deeper templates.
                     result = result.replace(f"%{i + 1}", "")
                     shadow = shadow.replace(f"%{i + 1}", "")
+                    decimal_shadow = decimal_shadow.replace(f"%{i + 1}", "")
+                    rendered_template = rendered_template.replace(f"%{i + 1}", "")
                 elif i in levels and i in self.counters.get(num_id, {}):
                     num_fmt = levels[i]["numFmt"]
                     if current_is_lgl and i < ilvl:
                         num_fmt = "decimal"
-                    count = self.counters[num_id][i]
+                    count = self.shown_counts.get(num_id, {}).get(
+                        i, self.counters[num_id][i]
+                    )
                     converter = self.FORMAT_CONVERTERS.get(num_fmt)
                     if converter is None:
                         self._note_unsupported_format(num_fmt)
@@ -815,12 +928,21 @@ class NumberingResolver:
                     ):
                         leading_pos = pos
                         leading_fmt = num_fmt
+                        # By the level's own format: isLgl renders an
+                        # ancestor in decimal here, not in its own label.
+                        own_fmt = levels[i]["numFmt"]
+                        own = self.FORMAT_CONVERTERS.get(own_fmt, str)
+                        leading_decimal = (
+                            own(count) == str(count)
+                            or own_fmt in self.SHADOW_DECIMAL_FORMATS
+                        )
                     if num_fmt in self.SHADOW_DECIMAL_FORMATS and pos != -1:
                         shadowed = True
                         shadow = shadow.replace(placeholder, str(count))
                     elif (
                         num_fmt in self.SHADOW_LETTER_FORMATS
-                        and lvl_text.strip() == f"{placeholder}."
+                        and lvl_text.strip()
+                        in (f"{placeholder}.", f"{placeholder})", f"({placeholder})")
                         and 1 <= count <= self.LIMITED_DOMAIN_FORMATS["lowerLetter"]
                     ):
                         # Rules and bounds: SHADOW_LETTER_FORMATS.
@@ -830,15 +952,93 @@ class NumberingResolver:
                     else:
                         shadow = shadow.replace(placeholder, formatted)
                     result = result.replace(placeholder, formatted)
+                    if formatted and pos != -1:
+                        rendered += 1
+                        non_decimal = non_decimal or formatted != str(count)
+                        decimal_shadow = decimal_shadow.replace(placeholder, str(count))
+                    else:
+                        decimal_shadow = decimal_shadow.replace(placeholder, "")
+                        rendered_template = rendered_template.replace(placeholder, "")
+
+            # A dotted compound label (two or more rendered placeholders
+            # joined by ".") that leads with a numbered level and has any
+            # non-decimal placeholder is shadowed all in decimal: 1.가 / 1.a
+            # / 1.A.b then read as multi-level numbers, like 1.1 under the
+            # same parent, instead of as a label of their own class. A
+            # compound cannot collide with its parent, so decimal is safe
+            # for letters too. A compound that leads with a letter or a
+            # numeral word (A.1, 가.1, I.1, 一.2) stays as it is: its
+            # parent's own label is no number, so a decimal child would
+            # rank above it. So does one whose ancestors' own labels are
+            # not its prefixes (1.a.i or 1.i under a parent labelled a.):
+            # _ancestors_read_as_prefixes. Other joiners stay as they are too: 一、一 or
+            # A 1 in decimal would read as a single number, the parent's
+            # count.
+            if (
+                rendered >= 2
+                and non_decimal
+                and leading_decimal
+                and self._ancestors_read_as_prefixes(levels, ilvl, lvl_text)
+                and _DOTTED_COMPOUND_TEMPLATE.fullmatch(rendered_template)
+                # 일.일 already has 1.1: no second reading to weigh.
+                and not (shadowed and shadow == decimal_shadow)
+            ):
+                plain_shadow = shadow if shadowed else None
+                shadowed = True
+                shadow = decimal_shadow
+                compound = True
 
             # An empty render carries no token to attribute a format to.
             self.last_label_format = leading_fmt if result else None
             if shadowed and result:
                 self.last_shadow_label = shadow
                 self.last_letter_shadow_source = letter_source
+                self.last_shadow_is_compound = compound
+                self.last_plain_shadow_label = plain_shadow
             return result
         except Exception:
             return ""
+
+    @staticmethod
+    def _ancestors_read_as_prefixes(levels: dict, ilvl: int, lvl_text: str) -> bool:
+        """Whether the levels above a compound label read as its prefixes.
+
+        The template must name every level from the first down to its own.
+        The first must label itself as a class smart heading puts above a
+        multi-level number or nests one under (1., Chapter 1, Article 1,
+        not (1) or 1)), and each one in between with the template's prefix
+        up to it. Otherwise some ancestor's own label is not what the
+        decimal shadow nests under.
+        """
+        from .smart_heading.style_key import (
+            CN_CHAPTER,
+            CN_CLAUSE,
+            EN_CHAPTER,
+            EN_CLAUSE,
+            EN_NUM,
+            classify_numbering,
+        )
+
+        template = lvl_text.strip()
+        found = list(re.finditer(r"%([1-9])", template))
+        named = [int(match.group(1)) - 1 for match in found]
+        if named != list(range(ilvl + 1)):
+            return False
+        leading = levels.get(0, {}).get("lvlText", "").replace("%1", "1")
+        cls = classify_numbering(f"{leading} Heading")
+        if cls is None or cls.style_key not in (
+            EN_NUM,
+            CN_CHAPTER,
+            EN_CHAPTER,
+            CN_CLAUSE,
+            EN_CLAUSE,
+        ):
+            return False
+        for match, level in list(zip(found, named))[1:-1]:
+            own = levels.get(level, {}).get("lvlText", "")
+            if own.strip().rstrip(".") != template[: match.end()]:
+                return False
+        return True
 
     @staticmethod
     def _to_alpha(n: int) -> str:

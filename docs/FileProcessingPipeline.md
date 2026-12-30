@@ -253,7 +253,7 @@ For Server deployments, `CUSTOM_CHUNKER=<registered-name>` (or `--custom-chunker
 
 `doc_status.metadata.custom_chunker` records the last attempted registered name/version with `authoritative: false`, separately from the unchanged `chunk_method` and `chunk_opts`. It survives retry/reset for diagnosis, not as an instruction, and is written only by attempts that actually consult the callback — an explicit F/R/V/P attempt leaves the previous observation in place instead of blanking it. Reprocessing a persisted document after changing/removing the configured identity warns once per attempt and proceeds under the current configuration — for no-selector documents as well as `C` ones, since both consult the callback. The existing per-attempt fallback warning is separate and unchanged. Author-supplied versions cannot detect implementation changes behind unchanged identities.
 
-> `drop_references` detection knobs `CHUNK_P_REFERENCES_TAIL_N` (default `0`: scan all content blocks; a positive value scans only the last N) / `CHUNK_P_REFERENCES_HEADINGS` (pipe-separated, default `References\|Bibliography\|参考文献`) are env-only and read live at run time. Global default can be set via env var `CHUNK_P_DROP_REFERENCES`. Blocks the parser marks `session_type="references"` are dropped whatever their heading and position; today that is a Word bibliography (inserted from the References tab) read by the native DOCX engine.
+> `drop_references` detection knobs `CHUNK_P_REFERENCES_TAIL_N` (default `0`: scan all content blocks; a positive value scans only the last N) / `CHUNK_P_REFERENCES_HEADINGS` (pipe-separated, default `References\|Bibliography\|参考文献\|참고문헌`; matched after any leading numbering label such as `7.` or `第七章`; English words at a word boundary, case-insensitively; CJK prefixes ignoring spaces and followed only by punctuation or a list word such as `列表` / `목록`, so `参考文献格式` is kept) are env-only and read live at run time. Global default can be set via env var `CHUNK_P_DROP_REFERENCES`. Blocks the parser marks `session_type="references"` are dropped whatever their heading and position; today that is a Word bibliography (inserted from the References tab) read by the native DOCX engine.
 
 ### 2.7 Validation, Priority, and Fallback
 
@@ -274,7 +274,7 @@ For Server deployments, `CUSTOM_CHUNKER=<registered-name>` (or `--custom-chunker
 
 | Engine | Description | Supported file formats (extensions) |
 | --- | --- | --- |
-| `legacy` | Legacy extraction; content is centrally extracted before joining the pipeline | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `odt` `tex` `epub` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` |
+| `legacy` | Legacy extraction; content is centrally extracted before joining the pipeline | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` |
 | `native` | Built-in intelligent structured content extractor | `docx` `md` `textpack` |
 | `mineru` | External MinerU content extraction engine | `pdf` `docx` `pptx` `xlsx` `png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp` (extensible, see `MINERU_ADDITIONAL_SUFFIXES`) |
 | `docling` | External Docling content extraction engine | `pdf` `docx` `pptx` `xlsx` `md` `html` `xhtml` `png` `jpg` `jpeg` `tiff` `webp` `bmp` (extensible, see `DOCLING_ADDITIONAL_SUFFIXES`) |
@@ -310,8 +310,8 @@ Supported extensions: `docx` / `md` / `textpack`. How to enable:
 | Element | Extraction behavior | Sidecar |
 | --- | --- | --- |
 | Heading levels | Heading 1–9 (inferred from `pPr/outlineLvl` or the style inheritance chain), feeding the `P` chunking strategy's heading-based splitting | `blocks.jsonl` |
-| Paragraphs | Includes hyperlink text and list auto-numbering; tracked changes keep only the final text (deletions removed) | `blocks.jsonl` |
-| Tables | 2D structure, auto-expanding merged cells (colspan/rowspan) and extracting cross-page repeated headers | `tables.json` |
+| Paragraphs | Includes hyperlink text and list auto-numbering; tracked changes keep only the final text (deletions removed); text with a phonetic guide (ruby, such as furigana or pinyin) keeps the annotated word, not the reading printed above it; a Symbol-font character added with Insert Symbol (`±`, `≤`, `μ`) reads as its Unicode character, while a symbol from another symbol font (Wingdings and the like) is dropped and text typed with the Symbol font applied reads as the letters typed (`a`, not `α`); a field nested in another field's code (`{ IF { PAGE } = 1 "one" "many" }`) shows only the outer field's result, as Word does, except when the outer field's code continues into the next paragraph or one run holds both the nested result and shown text, where the nested result is kept | `blocks.jsonl` |
+| Tables | 2D structure, auto-expanding merged cells (colspan/rowspan) and extracting cross-page repeated headers; rows deleted by tracked changes are left out, and a cell deleted by tracked changes keeps its grid columns empty, so the cells after it stay under their headers (Word, on accepting the deletion, shifts them left instead) | `tables.json` |
 | Images / drawings | Embedded images exported to a resource directory, with placeholders left in the body | `drawings.json` + `<base>.blocks.assets/` |
 | Equations | OMML → LaTeX, distinguishing block-level vs inline | `equations.json` |
 
@@ -336,7 +336,7 @@ The affected blocks' `positions` degrade to `[{"type": "paraid", "range": null}]
 
 Beyond `docx`, the `native` engine also supports Markdown:
 
-- `md`: splits by heading (ATX `#`), recognizes native pipe tables (with header), HTML `<table>` (with `<thead>`, preserving colspan/rowspan), block-level equations (a paragraph starting with `$$` and ending with `$$`; inline `$...$` is not recognized), and embedded images (base64 data URLs). Content inside fenced code blocks (```` ``` ````) is kept verbatim and not interpreted, and so is a YAML front matter block at the top of the file (between `---` lines), which stays at the start of the preface block. As with `docx`, `md` still defaults to `legacy`; select native via `LIGHTRAG_PARSER=md:native` or a filename `[native]` hint.
+- `md`: splits by heading (ATX `#`), recognizes native pipe tables (with header), HTML `<table>` (with `<thead>`, preserving colspan/rowspan), block-level equations (a paragraph starting with `$$` and ending with `$$`; inline `$...$` is not recognized), and embedded images (base64 data URLs). Content inside fenced code blocks (```` ``` ````) is kept verbatim and not interpreted, and so is a YAML front matter block at the top of the file (between `---` lines), which stays at the start of the preface block. A code fence starting in the first column ends a preceding list, so a heading indented by up to three spaces after the block starts a new section. As with `docx`, `md` still defaults to `legacy`; select native via `LIGHTRAG_PARSER=md:native` or a filename `[native]` hint.
 - `textpack`: a TextBundle-format zip package (markdown body plus a resource directory, conventionally `assets/`; the export format of Bear / Ulysses, etc.). Only `native` supports this extension, so it is routed to native automatically without a hint/rule.
   - **Package structure requirements** (the body is located by extension, not a fixed `text.markdown` name, so you can pack it with any zip tool):
     - The body file may have any name, as long as its extension is `.md` or `.markdown`.
@@ -670,10 +670,10 @@ Windows are cut at character boundaries of the source (the same `Tokenizer.split
 - **`CHUNK_V_SENTENCE_SPLIT_REGEX`** — str. Default:
 
   ```text
-  (?<=[.?!])\s+|(?<=[。？！])
+  (?<=[.?!؟۔])\s+|(?<=[.?!؟۔]["'”’)\]])\s+|(?<=[.?!؟۔]["'”’)\]]{2})\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])
   ```
 
-  The sentence split fed to LangChain's `SemanticChunker`. The default recognizes English `.?!` (requiring trailing whitespace, so `0.95` survives) and Chinese `。？！` (no whitespace required, matching continuous Chinese text). The env value is the raw regex — no JSON quoting.
+  The sentence split fed to LangChain's `SemanticChunker`. The default recognizes English `.?!`, the Arabic question mark `؟` and the Urdu full stop `۔` (requiring trailing whitespace, so `0.95` survives) and Chinese `。？！` (no whitespace required, matching continuous Chinese text). One or two closing quotes or brackets right after `。？！` (`”’」』）》】)`) stay with their sentence, so the split comes after them; a run of three keeps the sentence joined to the next one. A straight `"` is not treated as closing, since it opens quotes too. After `.?!؟۔` the split likewise comes after one or two closing marks (`"'”’)]`, straight quotes included because whitespace must follow them), so `"Stop." Then` splits after the quote. The env value is the raw regex — no JSON quoting.
 
 ##### V's embedding requests
 
@@ -738,7 +738,7 @@ Three layers of semantic guarantee:
     "breakpoint_threshold_type": "percentile",                // percentile | standard_deviation | interquartile | gradient
     "breakpoint_threshold_amount": null,                      // null = LangChain default
     "buffer_size": 1,
-    "sentence_split_regex": "(?<=[.?!])\\s+|(?<=[。？！])"      // default regex handles both English and Chinese sentence-ending punctuation
+    "sentence_split_regex": "(?<=[.?!؟۔])\\s+|(?<=[.?!؟۔][\"'”’)\\]])\\s+|(?<=[.?!؟۔][\"'”’)\\]]{2})\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"      // default regex handles both English and Chinese sentence-ending punctuation
                                                               // env/SDK only (CHUNK_V_SENTENCE_SPLIT_REGEX); the REST `chunking.params`
                                                               // object rejects this key with 422 — see GHSA-32jh-39m7-8x84 (ReDoS)
   },
@@ -899,7 +899,7 @@ Two additional rules:
 - **The text endpoints** (`/documents/text`, `/documents/texts`) must supply a valid `file_source`, whose basename is used for the name check; without one they return 400.
 - **Sourceless documents** (SDK `insert` / `ainsert` without `file_paths`, recorded as `file_path=unknown_source`) take no part in name dedup — `unknown_source` is only a placeholder, so two sourceless documents never collide on it — but they **are still deduplicated by content**: inserting the same text again is still a duplicate. The empty string and `no-file-path` behave the same way.
 
-Neither documents within one enqueue batch nor two concurrently issued enqueues can both slip past the check: the later one is always recognized as a duplicate and recorded as `FAILED`.
+Neither documents within one enqueue batch nor two concurrently issued enqueues can both slip past the check: the later one is always recognized as a duplicate and recorded as `FAILED`. Within a batch, a document is compared only with the earlier documents that were actually admitted: one rejected as a duplicate claims neither its name nor its content. So when an older `guide.docx` is stored and a batch carries the same new text as `guide.docx` and `handbook.docx`, the guide fails as a filename duplicate and the handbook is admitted.
 
 ### 7.2 What You Will See
 
@@ -910,10 +910,11 @@ Neither documents within one enqueue batch nor two concurrently issued enqueues 
 | An extra `FAILED` row appears with `error_msg` `File name already exists. Original doc_id: …, Status: …` | A batch enqueue or a scan hit the filename rule |
 | `FAILED` with `error_msg` `Identical content already exists under another filename. Original doc_id: …` | The content rule was hit |
 | `FAILED` with `error_msg` `N existing documents already share this file name …` | A legacy "one filename, several primary records" conflict that has to be repaired by doc id first |
+| `FAILED` with `error_msg` `Document ID collision. Supply distinct explicit IDs …` | Two different documents map to one doc id: an SDK `ids` value already used by another document, or a sourceless body whose text equals another document's file name. Insert again with distinct `ids` |
 
-The upload path is **fail-fast**: the first two cases return 409 outright, writing no file and leaving no trace in `doc_status`. The other three do leave a record in the document list, but **the records have different shapes** — do not go looking only for the `dup-` prefix:
+The upload path is **fail-fast**: the first two cases return 409 outright, writing no file and leaving no trace in `doc_status`. The other four do leave a record in the document list, but **the records have different shapes** — do not go looking only for the `dup-` prefix:
 
-- **A duplicate caught at enqueue time** (same name, or a content hash that already exists on the `legacy` path): a new `FAILED` record with a doc id prefixed `dup-` is created, and the original document is untouched. Its `metadata` carries `duplicate_kind` (`filename` / `content_hash`), `original_doc_id` and `original_track_id`, naming the copy that was kept.
+- **A duplicate caught at enqueue time** (same name, or a content hash that already exists on the `legacy` path): a new `FAILED` record with a doc id prefixed `dup-` is created, and the original document is untouched. Its `metadata` carries `duplicate_kind` (`filename` / `content_hash` / `id_conflict`), `original_doc_id` and `original_track_id`, naming the copy that was kept.
 - **A content duplicate found only after parsing** (`native` / `mineru` / `docling` have no content hash at enqueue time): **no** `dup-*` record is created. Instead this document's own `doc-*` record is flipped to `FAILED` in place with `metadata.is_duplicate=true` and `duplicate_kind=content_hash`, the `full_docs` row written for this attempt is deleted, and the source file is archived into `__parsed__`.
 - **`filename_conflict`**: several primary records already share the filename and the system **deliberately does not pick a primary for you**, so `original_doc_id` on this record does not name "the copy that was kept" — repair the conflict first, per [§7.3](#73-what-to-do-about-it).
 
@@ -1195,7 +1196,7 @@ Go through the full pipeline (registry-dispatched parsing `get_parser(engine).pa
 | Sub-step | Behavior |
 | --- | --- |
 | Engine comparison | If the engine implied by `process_options` ≠ `full_docs.parse_engine`, **only warn**, do not re-parse. The extracted content is an immutable fact; re-running a different engine would produce inconsistency. To switch engines, delete the whole document and re-upload it. |
-| Old chunks / entities / relations cleanup | Read `status_doc.chunks_list` to collect old chunk id set, call `_purge_doc_chunks_and_kg(doc_id, chunk_ids)`: delete chunk rows from `chunks_vdb` / `text_chunks`; reverse-lookup affected entities / relations by `entity_chunks` / `relation_chunks`, directly remove entries that have lost all sources from the graph and vector store, and call `rebuild_knowledge_from_chunks` to rebuild with the remaining chunks for entries still contributed by other documents; finally delete the index rows of this doc in `full_entities` / `full_relations`. After purge completes, `status_doc.chunks_list = []` / `chunks_count = 0` are reset to avoid the subsequent state-machine upsert writing back old IDs. |
+| Old chunks / entities / relations cleanup | Read `status_doc.chunks_list` to collect old chunk id set, call `_purge_doc_chunks_and_kg(doc_id, chunk_ids)`: delete chunk rows from `chunks_vdb` / `text_chunks` / `chunk_kg_refs`; reverse-lookup affected entities / relations by `entity_chunks` / `relation_chunks`, directly remove entries that have lost all sources from the graph and vector store, and call `rebuild_knowledge_from_chunks` to rebuild with the remaining chunks for entries still contributed by other documents; finally delete the index rows of this doc in `full_entities` / `full_relations`. After purge completes, `status_doc.chunks_list = []` / `chunks_count = 0` are reset to avoid the subsequent state-machine upsert writing back old IDs. |
 | `analyze_multimodal` | For enabled modalities, every run recomputes the sidecar item analysis and overwrites the existing `llm_analyze_result`. The LLM analysis cache still applies: a cache hit reuses the previous provider response, so semantic fields usually stay the same and only runtime fields such as `analyze_time` are rewritten. Cache misses, for example after changing the model or prompt, can produce different saved content. |
 | Re-chunk | Pick the strategy by the new `process_options.chunking`, with parameters read from `full_docs.chunk_options` (the enqueue snapshot; not overwritten by resume; env changes do not affect old documents that still chunk by the parameters from the moment of enqueue). The LightRAG Document path uses paragraph_semantic for P, the built-in F/R/V chunkers for their selectors, and the custom callback for C (or its warned fixed-token fallback if the callback is no longer configured). |
 | Entity extraction / KG-skip | Determined by the new `process_options.skip_kg` |

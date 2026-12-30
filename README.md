@@ -36,6 +36,7 @@
       <a href="README.md"><img src="https://img.shields.io/badge/🇺🇸English-1a1a2e?style=for-the-badge"></a>
       <a href="README-ja.md"><img src="https://img.shields.io/badge/🇯🇵日本語版-1a1a2e?style=for-the-badge"></a>
       <a href="README-id.md"><img src="https://img.shields.io/badge/🇮🇩Bahasa%20Indonesia-1a1a2e?style=for-the-badge"></a>
+      <a href="README-ar.md"><img src="https://img.shields.io/badge/%D8%A7%D9%84%D8%B9%D8%B1%D8%A8%D9%8A%D8%A9-1a1a2e?style=for-the-badge"></a>
     </p>
     <p>
       <a href="https://pepy.tech/projects/lightrag-hku"><img src="https://static.pepy.tech/personalized-badge/lightrag-hku?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads"></a>
@@ -134,7 +135,7 @@ lightrag-server
 | Tool | Used for | How to install |
 |---|---|---|
 | git | Cloning the repository | Your system package manager |
-| [uv](https://docs.astral.sh/uv/) | Virtual environment and Python dependencies. Downloads a suitable Python (3.11+) if the system has none | See the uv note above |
+| [uv](https://docs.astral.sh/uv/) | Virtual environment and Python dependencies. Downloads a suitable Python (3.11–3.14) if the system has none | See the uv note above |
 | [bun](https://bun.sh/docs/installation) | Building the WebUI | `curl -fsSL https://bun.sh/install \| bash` (Windows: `powershell -c "irm bun.sh/install.ps1 \| iex"`). The Linux script needs `unzip`, which minimal Debian / Ubuntu images lack: `sudo apt-get install -y unzip` |
 | make | Optional: the `make dev` shortcut and the `make env-*` setup wizard | Your system package manager |
 
@@ -158,7 +159,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` creates the virtual environment in `.venv/`. Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ./lightrag-cli -e ".[api]"` (or `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` installs the `lightrag` command from the checkout; without it pip looks for the pinned `lightrag-cli` on PyPI.
+`uv sync` creates the virtual environment in `.venv/`, on the Python 3.12 that `.python-version` pins (the version CI and the Docker images use); uv downloads it when it is missing, and `--python 3.13` or `UV_PYTHON` selects another version (3.11 to 3.14; CI tests 3.11, 3.12 and 3.14, and newer releases are untested: spaCy 3.8 fails to load its models on 3.15). Activate it with `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). With pip instead of uv: `python -m venv .venv`, activate it, then `pip install -e ./lightrag-cli -e ".[api]"` (or `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` installs the `lightrag` command from the checkout; without it pip looks for the pinned `lightrag-cli` on PyPI.
 
 **Step 3 — Build the WebUI**
 
@@ -591,6 +592,7 @@ Entries marked 🇨🇳 also ship a Chinese translation as `*-zh.md` in the same
 | [LLMProviderOptions.md](./docs/LLMProviderOptions.md) | Complete reference for provider generation options (`OPENAI_LLM_*`, `OLLAMA_LLM_*`, `GEMINI_LLM_*`, `BEDROCK_LLM_*`, `*_EMBEDDING_*`) |
 | [AsymmetricEmbedding.md](./docs/AsymmetricEmbedding.md) | Query/document asymmetric embedding (`EMBEDDING_ASYMMETRIC`) and per-model prefixes |
 | [MilvusConfigurationGuide.md](./docs/MilvusConfigurationGuide.md) | Tuning Milvus index parameters through `vector_db_storage_cls_kwargs` |
+| [QdrantTuningGuide.md](./docs/QdrantTuningGuide.md) | Opt-in Qdrant quantization, on-disk vectors and search tuning through `QDRANT_*` environment variables |
 
 **SDK and Development**
 
@@ -623,6 +625,14 @@ Deletes chunk-scoped LLM cache rows whose owning chunk no longer exists and that
 **`migrate_llm_cache.py`** — `lightrag-migrate-llm-cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
 
 Migrates default-mode caches (extraction, summary, multimodal analysis, smart-heading) between KV storage backends, preserving workspace isolation.
+
+**`migrate_mongo_doc_filter.py`** — `lightrag-migrate-mongo-doc-filter [--recreate]` — [README_MIGRATE_MONGO_DOC_FILTER.md](./lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md)
+
+Adds `full_doc_id` as a filter field to a MongoDB chunk vector index created before `doc_ids` support, in place where Atlas allows it, so `doc_ids` queries work on it without a restart.
+
+**`rebuild_chunk_kg_refs.py`** — `lightrag-rebuild-chunk-kg-refs [--apply]` — [README_REBUILD_CHUNK_KG_REFS.md](./lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)
+
+Writes the `chunk_kg_refs` forward-index rows (the entities and relations of each chunk) for data indexed before that index existed, from chunk tracking. Dry run by default; never removes anything. Requires the server to be stopped.
 
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 

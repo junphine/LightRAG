@@ -887,17 +887,19 @@ class TestResolvedWorkspace:
         assert "fromfile" not in str(excinfo.value)
 
     @pytest.mark.parametrize(
-        "env_var, precheck",
+        "env_var, value, precheck",
         [
-            ("POSTGRES_WORKSPACE", _precheck_requested_workspace),
-            ("NEO4J_WORKSPACE", _precheck_neo4j_workspace),
+            # Padding does not redirect: the PostgreSQL client strips it from
+            # the workspace and Neo4JStorage from the node label.
+            ("POSTGRES_WORKSPACE", " production ", _precheck_requested_workspace),
+            ("NEO4J_WORKSPACE", " production ", _precheck_neo4j_workspace),
         ],
         ids=["postgres", "neo4j"],
     )
     def test_precheck_allows_matching_or_unnamed_workspace(
-        self, monkeypatch, env_var, precheck
+        self, monkeypatch, env_var, value, precheck
     ):
-        monkeypatch.setenv(env_var, "production")
+        monkeypatch.setenv(env_var, value)
         precheck("production")
         precheck("")  # operator named nothing
         monkeypatch.delenv(env_var, raising=False)
@@ -1008,10 +1010,17 @@ class TestResolvedWorkspace:
         [
             ("", "base", True),  # each backend's own default
             ("base", "base", True),  # same name on both sides
+            ("staging", " staging ", True),  # NEO4J_WORKSPACE padded, same label
             ("", "staging", False),
             ("staging", "base", False),  # NEO4J_WORKSPACE unset, NetworkX named
         ],
-        ids=["both-defaults", "same-name", "default-vs-named", "named-vs-default"],
+        ids=[
+            "both-defaults",
+            "same-name",
+            "padded-label",
+            "default-vs-named",
+            "named-vs-default",
+        ],
     )
     def test_backend_default_workspace_names_match(
         self, source_ws, target_ws, accepted
@@ -1024,7 +1033,8 @@ class TestResolvedWorkspace:
         source = NetworkXStorage([], [], workspace=source_ws)
         target = Neo4JStorage([], [], workspace=target_ws)
         if accepted:
-            _check_resolved_workspace("", source, target)
+            # Requesting the source's own name must be accepted as well.
+            _check_resolved_workspace(source_ws, source, target)
         else:
             with pytest.raises(
                 MigrationPreconditionError, match="different workspaces"
@@ -1034,7 +1044,8 @@ class TestResolvedWorkspace:
     @pytest.mark.parametrize(
         "requested, resolved, error",
         [
-            (("", "prod"), ("", "prod"), None),  # unnamed source on its default
+            # Unnamed source on its default; a padded target is the same label.
+            (("", "prod"), ("", " prod "), None),
             (("test", "prod"), ("test", "production"), "requested target"),
             (("test", "prod"), ("other", "prod"), "requested source"),
             # Unnamed target moved by an env override: with the same-workspace
@@ -1458,16 +1469,30 @@ class TestCli:
         source, target = self._fakes()
         ctor_kwargs = _patch_factory(monkeypatch, source, target)
         monkeypatch.setenv("WORKSPACE", "env-ws")
-        main(["--workspace", "cli-ws"])
-        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "cli-ws"
-        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == "cli-ws"
+        # An explicit name keeps its exact spelling, even when it needs
+        # sanitization as a server WORKSPACE fallback.
+        main(["--workspace", "my-project"])
+        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "my-project"
+        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == "my-project"
 
     def test_workspace_defaults_to_env(self, monkeypatch):
         source, target = self._fakes()
         ctor_kwargs = _patch_factory(monkeypatch, source, target)
-        monkeypatch.setenv("WORKSPACE", "env-ws")
+        # The server serves WORKSPACE=my-project under my_project; the CLI
+        # default must read the same namespace, not a raw empty slice.
+        monkeypatch.setenv("WORKSPACE", "my-project")
         main([])
-        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "env-ws"
+        assert ctor_kwargs["PGGraphStorage"]["workspace"] == "my_project"
+        assert ctor_kwargs["PGTableGraphStorage"]["workspace"] == "my_project"
+
+    def test_reserved_env_workspace_reports_json(self, monkeypatch, capsys):
+        monkeypatch.setenv("WORKSPACE", "$meta")
+        with pytest.raises(SystemExit) as excinfo:
+            main([])
+        assert excinfo.value.code == 1
+        out = capsys.readouterr().out
+        assert "Invalid workspace name" in out
+        assert "'error':" in out
 
     def test_force_empty_target_defaults_false_and_dry_run_never_drops(
         self, monkeypatch, capsys

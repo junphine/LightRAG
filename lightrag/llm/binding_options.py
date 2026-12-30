@@ -305,10 +305,12 @@ class BindingOptions:
                         )
                     return bool(value)
 
-                # Get environment variable with proper type conversion
-                env_value = get_env_value(
-                    f"{arg_item['env_name']}", argparse.SUPPRESS, bool
-                )
+                # Get environment variable with proper type conversion. _UNSET
+                # rather than argparse.SUPPRESS is the fallback so the typo
+                # warning names it readably instead of printing "==SUPPRESS==".
+                env_value = get_env_value(f"{arg_item['env_name']}", _UNSET, bool)
+                if env_value is _UNSET:
+                    env_value = argparse.SUPPRESS
 
                 group.add_argument(
                     f"--{arg_item['argname']}",
@@ -321,10 +323,23 @@ class BindingOptions:
                 if resolved_type is not None:
                     resolved_type = _resolve_optional_type(resolved_type)
 
+                # Convert numbers here rather than leave the raw string for
+                # argparse: argparse converts a string default with `type` and
+                # exits on failure, so a blank OPENAI_LLM_TEMPERATURE= stopped
+                # the server. get_env_value keeps the binding default instead,
+                # quietly for a blank value and with a warning for a typo or a
+                # non-finite float (nan/inf). A blank string option (KEY= in
+                # .env/Compose) stays unset the same way; non-blank is verbatim.
+                env_type = resolved_type if resolved_type in (int, float) else str
+                env_value = get_env_value(f"{arg_item['env_name']}", _UNSET, env_type)
+                if env_value is _UNSET or (
+                    resolved_type is str and not env_value.strip()
+                ):
+                    env_value = argparse.SUPPRESS
                 group.add_argument(
                     f"--{arg_item['argname']}",
                     type=resolved_type,
-                    default=get_env_value(f"{arg_item['env_name']}", argparse.SUPPRESS),
+                    default=env_value,
                     help=arg_item["help"],
                 )
 
@@ -524,6 +539,8 @@ class BindingOptions:
                 parsed = get_env_value(role_env, _UNSET, field_type)
             elif field_type in (list, List[str], dict):
                 parsed = _parse_role_json(role_env, env_raw, field_type)
+            elif field_type is str:
+                parsed = env_raw if env_raw.strip() else _UNSET
             else:
                 parsed = env_raw
             if parsed is not _UNSET:

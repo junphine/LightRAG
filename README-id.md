@@ -36,6 +36,7 @@
       <a href="README.md"><img src="https://img.shields.io/badge/🇺🇸English-1a1a2e?style=for-the-badge"></a>
       <a href="README-ja.md"><img src="https://img.shields.io/badge/🇯🇵日本語版-1a1a2e?style=for-the-badge"></a>
       <a href="README-id.md"><img src="https://img.shields.io/badge/🇮🇩Bahasa%20Indonesia-1a1a2e?style=for-the-badge"></a>
+      <a href="README-ar.md"><img src="https://img.shields.io/badge/%D8%A7%D9%84%D8%B9%D8%B1%D8%A8%D9%8A%D8%A9-1a1a2e?style=for-the-badge"></a>
     </p>
     <p>
       <a href="https://pepy.tech/projects/lightrag-hku"><img src="https://static.pepy.tech/personalized-badge/lightrag-hku?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads"></a>
@@ -134,7 +135,7 @@ lightrag-server
 | Tool | Kegunaan | Cara instal |
 |---|---|---|
 | git | Clone repository | Package manager sistem |
-| [uv](https://docs.astral.sh/uv/) | Virtual environment dan dependency Python. Mengunduh Python yang sesuai (3.11+) bila sistem tidak memilikinya | Lihat catatan uv di atas |
+| [uv](https://docs.astral.sh/uv/) | Virtual environment dan dependency Python. Mengunduh Python yang sesuai (3.11–3.14) bila sistem tidak memilikinya | Lihat catatan uv di atas |
 | [bun](https://bun.sh/docs/installation) | Build WebUI | `curl -fsSL https://bun.sh/install \| bash` (Windows: `powershell -c "irm bun.sh/install.ps1 \| iex"`). Script Linux memerlukan `unzip`, yang tidak ada di image Debian / Ubuntu minimal: `sudo apt-get install -y unzip` |
 | make | Opsional: shortcut `make dev` dan setup wizard `make env-*` | Package manager sistem |
 
@@ -158,7 +159,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` membuat virtual environment di `.venv/`. Aktifkan dengan `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). Dengan pip alih-alih uv: `python -m venv .venv`, aktifkan, lalu `pip install -e ./lightrag-cli -e ".[api]"` (atau `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` memasang perintah `lightrag` dari checkout; tanpanya pip mencari `lightrag-cli` versi yang dipatok di PyPI.
+`uv sync` membuat virtual environment di `.venv/` dengan Python 3.12 yang dipatok oleh `.python-version` (versi yang dipakai CI dan image Docker); uv mengunduhnya bila belum ada, dan `--python 3.13` atau `UV_PYTHON` memilih versi lain (3.11 sampai 3.14; CI menguji 3.11, 3.12 dan 3.14, dan rilis yang lebih baru belum diuji: spaCy 3.8 gagal memuat modelnya di 3.15). Aktifkan dengan `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). Dengan pip alih-alih uv: `python -m venv .venv`, aktifkan, lalu `pip install -e ./lightrag-cli -e ".[api]"` (atau `pip install -e ./lightrag-cli -e ".[test,offline]"`). `./lightrag-cli` memasang perintah `lightrag` dari checkout; tanpanya pip mencari `lightrag-cli` versi yang dipatok di PyPI.
 
 **Langkah 3 — Build WebUI**
 
@@ -591,6 +592,7 @@ Entri yang ditandai 🇨🇳 juga menyediakan terjemahan bahasa Mandarin sebagai
 | [LLMProviderOptions.md](./docs/LLMProviderOptions.md) | Referensi lengkap opsi generation provider (`OPENAI_LLM_*`, `OLLAMA_LLM_*`, `GEMINI_LLM_*`, `BEDROCK_LLM_*`, `*_EMBEDDING_*`) |
 | [AsymmetricEmbedding.md](./docs/AsymmetricEmbedding.md) | Embedding asymmetric query/document (`EMBEDDING_ASYMMETRIC`) dan prefix per model |
 | [MilvusConfigurationGuide.md](./docs/MilvusConfigurationGuide.md) | Tuning parameter index Milvus melalui `vector_db_storage_cls_kwargs` |
+| [QdrantTuningGuide.md](./docs/QdrantTuningGuide.md) | Kuantisasi Qdrant, vektor on-disk, dan tuning pencarian melalui variabel lingkungan `QDRANT_*` |
 
 **SDK dan Development**
 
@@ -623,6 +625,14 @@ Menghapus entri cache LLM yang chunk pemiliknya sudah tidak ada dan tidak lagi d
 **`migrate_llm_cache.py`** — `lightrag-migrate-llm-cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
 
 Memigrasikan cache mode default (extraction, summary, analisis multimodal, smart-heading) antar-KV storage backend dengan tetap mempertahankan isolasi workspace.
+
+**`migrate_mongo_doc_filter.py`** — `lightrag-migrate-mongo-doc-filter [--recreate]` — [README_MIGRATE_MONGO_DOC_FILTER.md](./lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md)
+
+Menambahkan `full_doc_id` sebagai filter field ke indeks vektor chunk MongoDB yang dibuat sebelum dukungan `doc_ids` (diperbarui di tempat bila Atlas mengizinkan), sehingga kueri `doc_ids` berfungsi tanpa restart.
+
+**`rebuild_chunk_kg_refs.py`** — `lightrag-rebuild-chunk-kg-refs [--apply]` — [README_REBUILD_CHUNK_KG_REFS.md](./lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)
+
+Menulis baris indeks maju `chunk_kg_refs` (entitas dan relasi setiap chunk) untuk data yang diindeks sebelum indeks itu ada, dari chunk tracking. Secara default hanya dry run; tidak pernah menghapus apa pun. Server harus dihentikan.
 
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 

@@ -14,7 +14,7 @@ import math
 import mimetypes
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, BinaryIO, Sequence
 from urllib.parse import quote, urlparse
 
 import aiohttp
@@ -95,11 +95,21 @@ def _validate_base_url(url: str) -> str:
         raise LightRAGConfigError(
             "base_url must not embed credentials; pass api_key instead"
         )
-    if parsed.query or parsed.fragment:
+    # urlparse does not distinguish empty components from absent ones.
+    if "?" in cleaned or "#" in cleaned:
         raise LightRAGConfigError(
             "base_url must not include a query string or fragment"
         )
     return cleaned.rstrip("/")
+
+
+def _is_valid_timeout(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
 
 
 @dataclass(frozen=True)
@@ -118,12 +128,7 @@ class LightRAGClientConfig:
                 raise LightRAGConfigError("api_key must be a string")
             object.__setattr__(self, "api_key", self.api_key.strip() or None)
 
-        if (
-            isinstance(self.timeout_seconds, bool)
-            or not isinstance(self.timeout_seconds, (int, float))
-            or not math.isfinite(self.timeout_seconds)
-            or self.timeout_seconds <= 0
-        ):
+        if not _is_valid_timeout(self.timeout_seconds):
             raise LightRAGConfigError(
                 "timeout_seconds must be a finite positive number"
             )
@@ -143,7 +148,7 @@ def _optional_non_empty_str(value: Any, name: str) -> str | None:
         raise LightRAGValidationError(
             f"'{name}' must be a non-empty string when provided"
         )
-    return value.strip()
+    return value
 
 
 def _validate_int(value: Any, name: str) -> int:
@@ -175,12 +180,24 @@ def validate_upload_path(file_path: str | Path) -> Path:
     return path
 
 
-def _optional_bool(value: Any, name: str) -> bool | None:
-    if value is None:
-        return None
+def open_upload_file(path: Path) -> BinaryIO:
+    """Open a validated path for upload, reporting open failures as input errors."""
+    try:
+        return path.open("rb")
+    except OSError as exc:
+        raise LightRAGValidationError(f"Cannot open file {path}: {exc}") from exc
+
+
+def _validate_bool(value: Any, name: str) -> bool:
     if not isinstance(value, bool):
         raise LightRAGValidationError(f"'{name}' must be a boolean")
     return value
+
+
+def _optional_bool(value: Any, name: str) -> bool | None:
+    if value is None:
+        return None
+    return _validate_bool(value, name)
 
 
 def _validate_enum(value: Any, name: str, choices: tuple[str, ...]) -> str:
@@ -194,7 +211,14 @@ def _optional_str_list(
     name: str,
     *,
     choices: tuple[str, ...] | None = None,
+    strip: bool = True,
 ) -> list[str] | None:
+    """Validate a list of non-blank strings.
+
+    Pass ``strip=False`` to send the entries as given, so the client sends
+    what a direct REST call would: query keywords, which the server trims
+    itself, and document IDs, which the server matches exactly.
+    """
     if value is None:
         return None
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
@@ -203,7 +227,7 @@ def _optional_str_list(
     for entry in value:
         if not isinstance(entry, str) or not entry.strip():
             raise LightRAGValidationError(f"'{name}' entries must be non-empty strings")
-        cleaned = entry.strip()
+        cleaned = entry.strip() if strip else entry
         if choices is not None and cleaned not in choices:
             raise LightRAGValidationError(
                 f"'{name}' entries must be in: {', '.join(choices)}"
@@ -236,7 +260,18 @@ def _extract_error_detail(payload: Any, fallback_text: str) -> str:
 
 
 class LightRAGClient:
-    """Async REST client wrapping ``lightrag-server`` public endpoints."""
+    """Async REST client wrapping ``lightrag-server`` public endpoints.
+
+    Every endpoint expects a JSON response. An empty body raises
+    ``LightRAGAPIError`` even on a successful HTTP status.
+
+    An HTTP error response raises ``LightRAGAPIError`` with the server's
+    detail, also on an injected session created with
+    ``raise_for_status=True``: the client turns that check off for its own
+    requests, without changing the session. A ``raise_for_status`` callback
+    still runs; an exception it raises surfaces as
+    ``LightRAGConnectionError``, not ``LightRAGAPIError``.
+    """
 
     def __init__(
         self,
@@ -293,6 +328,7 @@ class LightRAGClient:
         """Send one request; ``timeout_seconds=None`` means no time limit."""
         url = f"{self.config.base_url}{path}"
         session = self._ensure_session()
+        uses_builtin_status_check = getattr(session, "raise_for_status", None) is True
         limit = (
             self.config.timeout_seconds
             if timeout_seconds is _CONFIG_TIMEOUT
@@ -307,8 +343,11 @@ class LightRAGClient:
                 json=json_body,
                 data=data,
                 timeout=aiohttp.ClientTimeout(total=limit),
+                raise_for_status=False if uses_builtin_status_check else None,
             ) as resp:
-                raw_text = await resp.text()
+                # The diagnostic preview can contain undecodable bytes. JSON
+                # below is still decoded strictly from the original body.
+                raw_text = await resp.text(errors="replace")
                 try:
                     parsed_json = await resp.json(content_type=None)
                 except Exception:
@@ -318,10 +357,11 @@ class LightRAGClient:
                     raise LightRAGAPIError(
                         resp.status, _extract_error_detail(parsed_json, raw_text), path
                     )
-                if parsed_json is None and raw_text.strip():
+                if parsed_json is None:
+                    preview = raw_text.strip()[:200] or "<empty>"
                     raise LightRAGAPIError(
                         resp.status,
-                        f"expected JSON response body, got: {raw_text.strip()[:200]}",
+                        f"expected JSON response body, got: {preview}",
                         path,
                     )
                 return parsed_json
@@ -355,14 +395,15 @@ class LightRAGClient:
         The server answers HTTP 200 whether it starts the deletion or refuses
         it: read ``status`` (``deletion_started``, ``busy``, ``not_allowed``).
         ``deletion_started`` means a background job began, not that it
-        finished.
+        finished. Non-boolean deletion flags raise ``LightRAGValidationError``
+        before the request.
         """
         if isinstance(doc_ids, str) or not doc_ids:
             raise LightRAGValidationError("doc_ids must be a non-empty list")
         body = {
-            "doc_ids": [_require_non_empty_str(d, "doc_id") for d in doc_ids],
-            "delete_file": delete_file,
-            "delete_llm_cache": delete_llm_cache,
+            "doc_ids": _optional_str_list(doc_ids, "doc_id", strip=False),
+            "delete_file": _validate_bool(delete_file, "delete_file"),
+            "delete_llm_cache": _validate_bool(delete_llm_cache, "delete_llm_cache"),
         }
         return await self._request(
             "DELETE", "/documents/delete_document", json_body=body
@@ -377,17 +418,24 @@ class LightRAGClient:
     ) -> dict[str, Any]:
         """Delete every document of the workspace via ``DELETE /documents``.
 
+        Pass booleans for the parsed-file and cache deletion flags.
+        Invalid flags raise ``LightRAGValidationError`` before the request.
         Synchronous on the server and possibly long, so it has no time limit
-        unless ``timeout_seconds`` sets one. The server answers HTTP 200 with
-        ``status`` ``success``, ``partial_success``, ``busy`` or ``fail``.
+        unless ``timeout_seconds`` sets a finite positive limit. The server
+        answers HTTP 200 with ``status`` ``success``, ``partial_success``, ``busy``
+        or ``fail``.
         """
+        if timeout_seconds is not None and not _is_valid_timeout(timeout_seconds):
+            raise LightRAGValidationError(
+                "'timeout_seconds' must be a finite positive number when provided"
+            )
         params = {
             key: "true"
             for key, enabled in (
                 ("delete_parsed_files", delete_parsed_files),
                 ("clear_llm_cache", clear_llm_cache),
             )
-            if enabled
+            if _validate_bool(enabled, key)
         }
         return await self._request(
             "DELETE",
@@ -413,11 +461,20 @@ class LightRAGClient:
 
         ``lightrag_cli.views.status_view`` turns the result into a summary.
         """
-        health, counts, pipeline = await asyncio.gather(
-            self.health(),
-            self.get_status_counts(),
-            self.get_pipeline_status(),
-        )
+        requests = [
+            asyncio.create_task(self.health()),
+            asyncio.create_task(self.get_status_counts()),
+            asyncio.create_task(self.get_pipeline_status()),
+        ]
+        try:
+            health, counts, pipeline = await asyncio.gather(*requests)
+        except BaseException:
+            # gather propagates the first failure while its siblings still hold
+            # connections. Drain them before returning the original error.
+            for task in requests:
+                task.cancel()
+            await asyncio.gather(*requests, return_exceptions=True)
+            raise
         return {"health": health, "status_counts": counts, "pipeline": pipeline}
 
     async def query(
@@ -447,6 +504,9 @@ class LightRAGClient:
         ):
             if (val := _optional_int(raw, key)) is not None:
                 payload[key] = val
+        # Sent verbatim: the server keeps these strings as given and uses them
+        # in the answer cache key, so stripping here would make a client call
+        # miss the entries of the same REST request.
         for key, raw in (
             ("response_type", response_type),
             ("user_prompt", user_prompt),
@@ -454,7 +514,7 @@ class LightRAGClient:
             if (val := _optional_non_empty_str(raw, key)) is not None:
                 payload[key] = val
         for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
-            if (val := _optional_str_list(raw, key)) is not None:
+            if (val := _optional_str_list(raw, key, strip=False)) is not None:
                 payload[key] = val
         for key, raw in (
             ("enable_rerank", enable_rerank),
@@ -493,7 +553,7 @@ class LightRAGClient:
             if (val := _optional_int(raw, key)) is not None:
                 payload[key] = val
         for key, raw in (("hl_keywords", hl_keywords), ("ll_keywords", ll_keywords)):
-            if (val := _optional_str_list(raw, key)) is not None:
+            if (val := _optional_str_list(raw, key, strip=False)) is not None:
                 payload[key] = val
         if (rerank := _optional_bool(enable_rerank, "enable_rerank")) is not None:
             payload["enable_rerank"] = rerank
@@ -566,12 +626,7 @@ class LightRAGClient:
         path = validate_upload_path(file_path)
 
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        try:
-            fh = path.open("rb")
-        except OSError as exc:
-            # Nothing has been sent yet, so this is a local input error.
-            raise LightRAGValidationError(f"Cannot open file {path}: {exc}") from exc
-        with fh:
+        with open_upload_file(path) as fh:
             # quote_fields=False sends the basename as is: the server does not
             # percent-decode it, so quoting would break non-ASCII names and the
             # parser hints carried in the filename.

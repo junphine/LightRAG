@@ -5,6 +5,7 @@ import sys
 
 import asyncio
 import contextvars
+import heapq
 import html
 import csv
 import inspect
@@ -12,9 +13,11 @@ import json
 import logging
 import logging.handlers
 import math
+import numbers
 import configparser
 import os
 import re
+import unicodedata
 import time
 import uuid
 import threading
@@ -70,6 +73,7 @@ from lightrag.constants import (
     DEFAULT_COMPACT_BATCH_LIMIT,
     DEFAULT_QUEUE_STATS_MIN_PUBLISH_INTERVAL,
 )
+from lightrag.kg.write_seq import WRITE_SEQ_FIELD
 
 # Precompile regex pattern for JSON sanitization (module-level, compiled once)
 _SURROGATE_PATTERN = re.compile(r"[\uD800-\uDFFF\uFFFE\uFFFF]")
@@ -5381,11 +5385,17 @@ async def save_to_cache(hashing_kv, cache_data: CacheData):
     await hashing_kv.upsert({flattened_key: cache_entry})
 
 
-_UNICODE_ESCAPE_RUN_PATTERN = re.compile(r"(?:\\u[0-9a-fA-F]{4})+")
+# Tokens ``safe_unicode_decode`` recognises, in scan order: an escaped
+# backslash (``\\``) passes through untouched, so a ``\uXXXX`` that follows
+# one is literal text rather than an escape; a run of ``\uXXXX`` escapes is
+# decoded together so valid UTF-16 surrogate pairs combine.
+_UNICODE_ESCAPE_TOKEN_PATTERN = re.compile(r"\\\\|(?:\\u[0-9a-fA-F]{4})+")
 _LONE_SURROGATE_PATTERN = re.compile("[\ud800-\udfff]")
 # The longest suffix the next streamed chunk could still extend into another
 # decoding: a high-surrogate escape awaiting its low half, and/or an escape
-# cut before its fourth hex digit (down to a bare backslash).
+# cut before its fourth hex digit (down to a bare backslash). The match may
+# begin inside a backslash run, on the second half of an escaped backslash:
+# ``StreamingUnicodeDecoder.feed`` widens it to the start of that run.
 _OPEN_ESCAPE_SUFFIX_PATTERN = re.compile(
     r"(?:\\u[dD][89abAB][0-9a-fA-F]{2})?(?:\\(?:u[0-9a-fA-F]{0,3})?)?\Z"
 )
@@ -5395,17 +5405,22 @@ def safe_unicode_decode(content: bytes) -> str:
     r"""Decode complete \uXXXX runs, combining valid UTF-16 surrogate pairs.
 
     Other escape sequences and already-decoded UTF-8 text are preserved. An
-    escaped surrogate with no partner in its run is dropped, as
-    ``sanitize_text_for_encoding`` drops surrogates: it cannot be encoded.
-    A streamed response must go through ``StreamingUnicodeDecoder`` instead,
-    or a pair split across two chunks is dropped as two lone halves.
+    escaped backslash (``\\``) stays an escaped backslash: the ``\uXXXX``
+    after it is literal text, not an escape. An escaped surrogate with no
+    partner in its run is dropped, as ``sanitize_text_for_encoding`` drops
+    surrogates: it cannot be encoded. A streamed response must go through
+    ``StreamingUnicodeDecoder`` instead, or a pair split across two chunks
+    is dropped as two lone halves.
     """
 
     def replace_unicode_escape(match: re.Match[str]) -> str:
-        decoded = json.loads(f'"{match.group(0)}"')
+        token = match.group(0)
+        if token == "\\\\":
+            return token
+        decoded = json.loads(f'"{token}"')
         return _LONE_SURROGATE_PATTERN.sub("", decoded)
 
-    return _UNICODE_ESCAPE_RUN_PATTERN.sub(
+    return _UNICODE_ESCAPE_TOKEN_PATTERN.sub(
         replace_unicode_escape, content.decode("utf-8")
     )
 
@@ -5431,10 +5446,15 @@ class StreamingUnicodeDecoder:
             self._pending = ""
         if "\\" not in text:
             return text
-        match = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text)
-        if match.start() < len(text):
-            self._pending = text[match.start() :]
-            text = text[: match.start()]
+        start = _OPEN_ESCAPE_SUFFIX_PATTERN.search(text).start()
+        # Hold the whole backslash run the suffix begins in. Cut inside it,
+        # an escaped backslash loses its second half to the held text, which
+        # then decodes as an escape the whole text does not contain.
+        while start and text[start - 1] == "\\":
+            start -= 1
+        if start < len(text):
+            self._pending = text[start:]
+            text = text[:start]
         if r"\u" in text:
             text = safe_unicode_decode(text.encode("utf-8"))
         return text
@@ -5655,6 +5675,10 @@ async def aexport_data(
             - md: Markdown tables
             - txt: Plain text formatted output
         include_vector_data: Whether to include data from the vector database.
+
+    Raises:
+        ValueError: If the format is unsupported or a cell exceeds Excel's
+            32,767 UTF-16 code unit limit. Both checks precede opening the file.
     """
     # Collect data
     entities_data = []
@@ -5778,19 +5802,15 @@ async def aexport_data(
                 "records committed by another process."
             )
         for rel in client_storage["data"]:
-            # Faiss materializes the embedding INTO its metadata rows -- at
-            # flush time, and again by reconstruction when loading a
-            # persisted index -- so a raw `str(rel)` would carry the full
-            # vector even for the default vector-free export, inflating the
-            # file by orders of magnitude and emitting embeddings the caller
-            # asked to leave out. Faiss's own read paths filter the key for
-            # exactly this reason. NanoVectorDB is unaffected either way: it
-            # keeps vectors in a separate `matrix`, not in these rows.
-            #
-            # Build a new dict rather than popping: these rows are live
-            # references into the backend's own metadata store.
+            # Faiss stores the embedding in __vector__. NanoVectorDB keeps a
+            # compressed copy in vector alongside its separate search matrix.
+            # The write-order token is storage bookkeeping, never payload, so it
+            # is dropped whatever the flag says.
+            # Filter a copy because these rows are live backend metadata.
+            omitted = {WRITE_SEQ_FIELD}
             if not include_vector_data:
-                rel = {k: v for k, v in rel.items() if k != "__vector__"}
+                omitted |= {"__vector__", "vector"}
+            rel = {k: v for k, v in rel.items() if k not in omitted}
             relationships_data.append(
                 {
                     "relationship_id": rel["__id__"],
@@ -5836,23 +5856,41 @@ async def aexport_data(
         # Excel export
         import pandas as pd
 
-        entities_df = pd.DataFrame(entities_data) if entities_data else pd.DataFrame()
-        relations_df = (
-            pd.DataFrame(relations_data) if relations_data else pd.DataFrame()
-        )
-        relationships_df = (
-            pd.DataFrame(relationships_data) if relationships_data else pd.DataFrame()
-        )
+        sheets = {
+            "Entities": entities_data,
+            "Relations": relations_data,
+            "Relationships": relationships_data,
+        }
 
-        with pd.ExcelWriter(output_path, engine="xlsxwriter") as writer:
-            if not entities_df.empty:
-                entities_df.to_excel(writer, sheet_name="Entities", index=False)
-            if not relations_df.empty:
-                relations_df.to_excel(writer, sheet_name="Relations", index=False)
-            if not relationships_df.empty:
-                relationships_df.to_excel(
-                    writer, sheet_name="Relationships", index=False
-                )
+        # Check every sheet before ExcelWriter opens and truncates the target.
+        max_cell_length = 32_767
+        for sheet_name, rows in sheets.items():
+            for row_num, row in enumerate(rows, start=2):
+                for column, value in row.items():
+                    if not isinstance(value, str):
+                        continue
+                    length = len(value.encode("utf-16-le")) // 2
+                    if length > max_cell_length:
+                        raise ValueError(
+                            f"Excel sheet '{sheet_name}', row {row_num}, column "
+                            f"'{column}' contains {length} UTF-16 code units "
+                            f"(limit {max_cell_length}). Use CSV to export the full data."
+                        )
+
+        # Keep names literal. XlsxWriter treats "=> arrow" as a formula
+        # and writes "internal:ALICE" as a link labelled "ALICE".
+        with pd.ExcelWriter(
+            output_path,
+            engine="xlsxwriter",
+            engine_kwargs={
+                "options": {"strings_to_formulas": False, "strings_to_urls": False}
+            },
+        ) as writer:
+            for sheet_name, rows in sheets.items():
+                if rows:
+                    pd.DataFrame(rows).to_excel(
+                        writer, sheet_name=sheet_name, index=False
+                    )
 
     elif file_format == "md":
         # Markdown export
@@ -6373,29 +6411,41 @@ def remove_think_tags(text: str) -> str:
     return TruncatedResponse(cleaned) if was_truncated else cleaned
 
 
+def _is_unclosed_think(cleaned: str) -> bool:
+    """Return True when ``remove_think_tags`` output is an unclosed think block.
+
+    Case-sensitive, like ``remove_think_tags``. Only a LEADING ``<think>``
+    counts: a ``<think>`` after answer text leaves that answer to salvage.
+    """
+    stripped = cleaned.strip()
+    return stripped.startswith("<think>") and "</think>" not in stripped
+
+
 def _reject_empty_truncated_response(
     cleaned: str, *, raw_len: int, cache_type: str, chunk_id: str | None
 ) -> None:
-    """Fail a truncated response that think-tag removal left with nothing.
+    """Fail a truncated response that think-tag removal left empty or unclosed.
 
     The provider bindings each escalate their own empty + token-limit response,
-    but they cannot see this one: ``<think>reasoning</think>`` with no answer
-    after it is a NON-empty payload, so it passes every binding's check and
-    only becomes visibly empty here. This function is the shared throat that
-    every KG-building LLM call passes through, so the rule lands once for all
-    four providers.
+    but they cannot see this one: ``<think>reasoning</think>`` with no answer,
+    or an unclosed ``<think>reasoning`` cut off mid-trace, is a NON-empty
+    payload, so it passes every binding's check and only shows here. This
+    function is the shared throat that every KG-building LLM call passes
+    through, so the rule lands once for all four providers.
 
     Parse-stage callers (``cache_type="smartheading"``) already treat an empty
     answer as an error — ``_parse_llm_json`` raises ``TitleBlockLLMError`` on
     it — so this only replaces "answer carries no JSON object" with the actual
     cause and its remedy.
     """
-    if not is_truncated_response(cleaned) or cleaned.strip():
+    if not is_truncated_response(cleaned):
+        return
+    if cleaned.strip() and not _is_unclosed_think(cleaned):
         return
     diagnostics = format_response_diagnostics(
         chunk_id=chunk_id,
-        # Everything the model produced was reasoning, by construction: the
-        # payload was non-empty before think-tag removal and empty after.
+        # Everything the model produced was reasoning, by construction: what
+        # think-tag removal left is empty or an unclosed <think> block.
         reasoning_content_len=raw_len,
     )
     hint = empty_length_truncated_hint(
@@ -6422,8 +6472,7 @@ def is_reasoning_only_answer(response: Any) -> bool:
     if not isinstance(response, str) or not response.strip():
         return False
     cleaned = remove_think_tags(response)
-    unclosed_think = cleaned.startswith("<think>") and "</think>" not in cleaned
-    return not cleaned or unclosed_think
+    return not cleaned or _is_unclosed_think(cleaned)
 
 
 def reject_reasoning_only_answer(response: Any) -> None:
@@ -6433,10 +6482,10 @@ def reject_reasoning_only_answer(response: Any) -> None:
     (``kg_query``, ``naive_query``, bypass mode). The query paths pass
     ``enable_cot=True``, and a ``<think>...</think>`` wrapper with no answer
     after it is a NON-empty string, so without this check it is returned and
-    cached as the answer. The bindings with a retry policy (OpenAI, OpenAI
-    Responses, Gemini) already raise on that shape in their non-streaming
-    path; this is the safety net for every other source of it: Zhipu, models
-    that put the trace inline in ``content``, and custom LLM functions.
+    cached as the answer. OpenAI, OpenAI Responses, Gemini, and Zhipu already
+    reject that shape in their non-streaming paths; this is the safety net
+    for models that put the trace inline in ``content`` and custom LLM
+    functions.
 
     Raises :class:`EmptyTruncatedResponseError` for a ``TruncatedResponse``
     and :class:`ReasoningOnlyResponseError` otherwise. Streaming responses and
@@ -6770,10 +6819,8 @@ async def use_llm_func_with_cache(
             safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
         )
     except Exception as e:
-        # Add [LLM func] prefix to error message
-        error_msg = f"[LLM func] {str(e)}"
-        # Re-raise with the same exception type but modified message
-        raise type(e)(error_msg) from e
+        prefixed_exception = create_prefixed_exception(e, "[LLM func]")
+        raise prefixed_exception from e
 
     # Generate timestamp for non-cached LLM call
     current_timestamp = int(time.time())
@@ -6830,6 +6877,235 @@ def remove_spaces_next_to_chinese(text: str, *, multiline: bool = False) -> str:
     )
 
 
+def replace_araea_with_middle_dot(text: str) -> str:
+    """Write the Korean interpunct ``ㆍ`` (U+318D) as ``·`` (U+00B7).
+
+    Korean statutes and official documents separate the words of a name with
+    the letter ``ㆍ`` (HANGUL LETTER ARAEA) instead of the middle dot
+    (``남녀고용평등과 일ㆍ가정 양립 지원에 관한 법률``). An LLM copies it in
+    some chunks and writes ``·`` in others, which gave one entity two names.
+
+    This is a rule of :func:`normalize_extracted_info`, which runs it itself.
+    It makes a name shorter in bytes (3 to 2), so a caller that cuts a name to
+    a byte limit runs it on the cut name, after
+    :func:`remove_spaces_next_to_chinese`.
+    """
+    return text.replace("\u318d", "\u00b7")
+
+
+_OUTER_QUOTE_PAIRS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"), ("《", "》"))
+
+# The pairs the final pass removes: the ones above, then the guillemets « »
+# that Arabic, French, Russian and many other languages quote with. They are
+# left out of the first pass on purpose: a final pass is a function of the
+# previous result, so a new pair there can only merge names.
+_EXPOSED_OUTER_QUOTE_PAIRS = (*_OUTER_QUOTE_PAIRS, ("«", "»"))
+
+
+def _remove_outer_quote_pairs(
+    text: str, pairs: tuple[tuple[str, str], ...] = _OUTER_QUOTE_PAIRS
+) -> str:
+    """Remove each outer quote or book title pair, in this order, once.
+
+    A pair goes only when the text between its marks holds neither mark. Only
+    the input's length is checked, so a lone quote that an earlier pair left
+    behind is removed as a pair of its own.
+    """
+    if len(text) < 2:
+        return text
+    for opening, closing in pairs:
+        if text.startswith(opening) and text.endswith(closing):
+            inner_content = text[1:-1]
+            if opening not in inner_content and closing not in inner_content:
+                text = inner_content
+    return text
+
+
+def _is_filtered_numeric_name(name: str) -> bool:
+    """Whether ``name`` is short numeric content that is not an identifier.
+
+    Fewer than 3 characters of digits only, or fewer than 6 of digits and dots
+    with at least one dot (``1.2.3``, ``12.3``, ``.123``, ``123.``).
+    """
+    if len(name) < 3 and re.match(r"^[0-9]+$", name):
+        return True
+    return len(name) < 6 and "." in name and all(c.isdigit() or c == "." for c in name)
+
+
+def remove_exposed_outer_quotes(text: str) -> str:
+    """Remove the outer quote pairs that the later rules left at the edges.
+
+    The outer quote rule of :func:`normalize_extracted_info` runs before the
+    inner quote removal and the strip, so a stray mark or space in front of a
+    pair hid it: ``《三体》”`` kept its book title marks while ``《三体》``
+    lost them, and ``'"Hamlet"'`` kept its double quotes while
+    ``"'Hamlet'"`` lost both pairs. One entity, two names.
+
+    It also removes the guillemets ``« »``, which the first run does not know:
+    an LLM keeps them in some chunks and drops them in others, so
+    ``«الأم»`` and ``الأم``, or ``« Le Monde »`` and ``Le Monde``, were two
+    names for one entity. Guillemets inside a name stay, as book title marks
+    do.
+
+    This is the last quote rule of :func:`normalize_extracted_info`, which
+    runs it itself on the final value, so it is a function of the previous
+    result and can only merge names; only :func:`remove_arabic_tatweel`,
+    :func:`compose_unicode` and :func:`remove_invisible_format_characters`,
+    which remove no mark, run after it. It makes a name shorter, so a caller
+    that cuts a name to a length limit runs it on the cut name, after
+    :func:`remove_quotes_next_to_hangul`. Do not move it in front of the other
+    quote passes: they remove marks too, and a pair removed before them
+    splits names they used to merge.
+
+    A pair stays when nothing would be left without it (``""``, ``《》``,
+    ``«»``), or only what the numeric filters reject (``"12"``): the caller's
+    empty-name check has already run, and the result must still be a name.
+    """
+    # The guillemets come in a second loop, on the first loop's result, so
+    # that adding them only merges: in one loop, ``"«»"`` would keep both
+    # pairs (removing them leaves nothing) while ``«»`` stays as it was.
+    text = _remove_exposed_pairs(text, _OUTER_QUOTE_PAIRS)
+    return _remove_exposed_pairs(text, _EXPOSED_OUTER_QUOTE_PAIRS)
+
+
+def _remove_exposed_pairs(text: str, pairs: tuple[tuple[str, str], ...]) -> str:
+    """Remove ``pairs`` at the edges until none is left (see the caller)."""
+    while True:
+        unwrapped = _remove_outer_quote_pairs(text, pairs)
+        if unwrapped == text:
+            return text
+        # Only the edges a removed pair exposed are stripped: a capped key
+        # may end in a space, and that key must stay as it is.
+        unwrapped = unwrapped.strip()
+        if not unwrapped or _is_filtered_numeric_name(unwrapped):
+            return text
+        text = unwrapped
+
+
+def remove_quotes_next_to_hangul(text: str) -> str:
+    """Remove the straight quotes ``"`` and ``'`` next to a Hangul syllable.
+
+    The quote rule of :func:`normalize_extracted_info` removes the straight
+    quotes next to a Chinese character only, so ``"삼성"전자`` kept its quotes
+    while ``삼성전자`` and ``“삼성”전자`` (curly quotes are always removed) did
+    not: one entity, two names. Korean separates words with spaces, so unlike
+    the Chinese rules no space is removed.
+
+    This is a rule of :func:`normalize_extracted_info`, which runs it itself,
+    last and on the final value, so it is a function of the previous result and
+    can only merge names. It makes a name shorter, so a caller that cuts a name
+    to a length limit runs it on the cut name, after
+    :func:`replace_araea_with_middle_dot`.
+    """
+    text = re.sub(r"['\"]+(?=[\uac00-\ud7a3])", "", text)
+    return re.sub(r"(?<=[\uac00-\ud7a3])['\"]+", "", text)
+
+
+# Arabic-script letters and the marks written on them (harakat, shadda,
+# superscript alef, Quranic marks), from the Arabic, Arabic Supplement and
+# Arabic Extended-A/B blocks, and the presentation forms that text extracted
+# from a PDF often carries instead (Arabic Presentation Forms-A and -B). U+0640
+# itself, the Arabic-Indic digits, punctuation, symbols and the BOM (U+FEFF)
+# are left out.
+_ARABIC_LETTER_OR_MARK = (
+    "\u0610-\u061a\u0620-\u063f\u0641-\u065f\u066e-\u06d3\u06d5-\u06dc"
+    "\u06df-\u06e8\u06ea-\u06ef\u06fa-\u06fc\u06ff\u0750-\u077f"
+    "\u0870-\u0887\u0889-\u088e\u0898-\u08e1\u08e3-\u08ff"
+    "\ufb50-\ufbb1\ufbd3-\ufd3d\ufd50-\ufd8f\ufd92-\ufdc7\ufdf0-\ufdfb"
+    "\ufe70-\ufe74\ufe76-\ufefc"
+)
+_TATWEEL_NEXT_TO_ARABIC = re.compile(
+    rf"(?<=[{_ARABIC_LETTER_OR_MARK}])\u0640+|\u0640+(?=[{_ARABIC_LETTER_OR_MARK}])"
+)
+
+
+def remove_arabic_tatweel(text: str) -> str:
+    """Remove the Arabic tatweel (U+0640) joined to an Arabic letter.
+
+    The tatweel (kashida) only stretches the joining stroke between two
+    letters; it carries no sound and no meaning. Justified Arabic text, and
+    many PDFs, use it to fill a line (``مـحـمـد``, ``الـكتاب``), and an LLM
+    copies it in some chunks and not in others, so ``الكتـاب`` and
+    ``الكتاب`` were two nodes for one entity.
+
+    Only a tatweel next to an Arabic letter or mark goes, so a name keeps at
+    least that letter and never becomes empty or a number; a tatweel standing
+    alone, or between spaces, stays.
+
+    This is a rule of :func:`normalize_extracted_info`, which runs it itself,
+    last and on the final value, so it is a function of the previous result
+    and can only merge names. It makes a name shorter, so a caller that cuts
+    a name to a length limit runs it on the cut name, after
+    :func:`remove_exposed_outer_quotes`. It never removes a quote or changes
+    which character a name starts or ends with, other than a tatweel, so it
+    leaves no pair for that pass to find.
+    """
+    return _TATWEEL_NEXT_TO_ARABIC.sub("", text)
+
+
+def compose_unicode(text: str) -> str:
+    """Write a name in Unicode Normalization Form C (NFC).
+
+    The same letter can be one code point or a base letter and a combining
+    mark: ``é`` as U+00E9 or ``e`` + U+0301, ``آ`` as U+0622 or ``ا`` + U+0653,
+    a Hangul syllable as one code point or its jamo. They look the same, but
+    text copied from macOS file names, some PDFs and some keyboards gives the
+    second spelling, so ``São Paulo`` and ``São Paulo`` were two names for one
+    entity.
+
+    This is a rule of :func:`normalize_extracted_info`, on the final value,
+    so it is a function of the previous result and can only merge names. For
+    a few characters, such as ``क़`` (U+0958), NFC gives more code points than
+    it reads, so a caller that cuts a name to a length limit runs it on the
+    cut name and cuts again.
+    """
+    return unicodedata.normalize("NFC", text)
+
+
+# Characters that print nothing and reach a name by accident: the
+# bidirectional marks and their embedding, override and isolate controls, the
+# zero width space, the word joiner, the byte order mark and the soft hyphen.
+# The zero width non-joiner and joiner (U+200C, U+200D) are left out: Persian,
+# Urdu and the Indic scripts spell words with them.
+_INVISIBLE_FORMAT_CHARACTERS = re.compile(
+    "[\u00ad\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
+)
+
+
+def remove_invisible_format_characters(text: str) -> str:
+    """Remove the invisible format characters from a name.
+
+    Text copied from right-to-left pages, PDFs and word processors carries
+    characters that print nothing: the bidirectional marks (U+200E, U+200F,
+    U+061C) and controls (U+202A to U+202E, U+2066 to U+2069), the zero width
+    space (U+200B), the word joiner (U+2060), the byte order mark (U+FEFF) and
+    the soft hyphen (U+00AD). ``Paris`` and ``Paris`` followed by a
+    left-to-right mark look the same but were two names for one entity. The
+    zero width non-joiner and joiner stay: Persian, Urdu and the Indic scripts
+    spell words with them.
+
+    A space the removal leaves doubled or at an edge goes too. A name is kept
+    as it is when nothing would be left, or only what the numeric filters
+    reject, because the parsers check for an empty name before this rule runs.
+
+    This is the last rule of :func:`normalize_extracted_info`, on the final
+    value, so it is a function of the previous result and can only merge
+    names. It makes a name shorter, so a caller that cuts a name to a length
+    limit runs it on the cut name, after :func:`compose_unicode`.
+    """
+    cleaned = _INVISIBLE_FORMAT_CHARACTERS.sub("", text)
+    if cleaned == text:
+        return text
+    # Spaces are collapsed and stripped only when a character was removed: a
+    # capped key may end in a space, and a key with nothing to remove must
+    # stay as it is. Once one was, the whole name is collapsed and stripped,
+    # which still takes only the previous key.
+    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    if not cleaned or _is_filtered_numeric_name(cleaned):
+        return text
+    return cleaned
+
+
 def sanitize_and_normalize_extracted_text(
     input_text: str,
     remove_inner_quotes=False,
@@ -6877,9 +7153,14 @@ def normalize_entity_name(input_text: str, *, final_space_pass: bool = True) -> 
     """Normalize an entity identifier using the extraction naming contract.
 
     A caller that caps the identifier's length must pass
-    ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`
-    on the capped result, as the extraction parsers in ``lightrag.operate`` do
-    (see :func:`normalize_extracted_info`).
+    ``final_space_pass=False`` and run :func:`remove_spaces_next_to_chinese`,
+    then :func:`replace_araea_with_middle_dot`,
+    :func:`remove_quotes_next_to_hangul`,
+    :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
+    :func:`compose_unicode` and :func:`remove_invisible_format_characters`,
+    on the capped result, as the extraction parsers in ``lightrag.operate``
+    do (see
+    :func:`normalize_extracted_info`).
     """
     return sanitize_and_normalize_extracted_text(
         input_text, remove_inner_quotes=True, final_space_pass=final_space_pass
@@ -6922,6 +7203,24 @@ def normalize_extracted_info(
         - Last, in a single-line value: remove the spaces this leaves between
           Chinese characters and between Chinese and Latin text
           (``Apple "苹果"`` gives ``Apple苹果``, as ``Apple 苹果`` does)
+        - After that, in a single-line value: write the Korean interpunct
+          ``ㆍ`` as ``·`` (``일ㆍ가정`` gives ``일·가정``); see
+          :func:`replace_araea_with_middle_dot`
+        - Then, in a single-line value: remove the English quotation marks
+          next to a Hangul syllable (``"삼성"전자`` gives ``삼성전자``); see
+          :func:`remove_quotes_next_to_hangul`
+        - Then, in a single-line value: remove the outer pairs the rules
+          above exposed at the edges (``《三体》”`` gives ``三体``); see
+          :func:`remove_exposed_outer_quotes`
+        - Then, in a single-line value: remove the Arabic tatweel joined
+          to a letter (``الكتـاب`` gives ``الكتاب``); see
+          :func:`remove_arabic_tatweel`
+        - Then, in a single-line value: write the value in Unicode NFC, so
+          a letter written with a combining mark is the same name as the
+          precomposed letter; see :func:`compose_unicode`
+        - Finally, in a single-line value: remove the invisible format
+          characters (bidirectional marks, zero width space, soft hyphen,
+          byte order mark); see :func:`remove_invisible_format_characters`
 
     Args:
         name: Entity name to normalize
@@ -6931,12 +7230,19 @@ def normalize_extracted_info(
             contains no corresponding quote characters.
         multiline: whether the value is free text whose line breaks are
             kept (descriptions) or a single-line value (the default).
-        final_space_pass: ``False`` leaves out the last rule above (the
-            second run of the space rules). A caller that cuts the value to a
-            length limit passes ``False`` and runs
-            :func:`remove_spaces_next_to_chinese` on the cut value: the pass
-            shortens a value, so running it before the cut lets two spellings
-            that used to be cut to the same key be cut to different ones.
+        final_space_pass: ``False`` leaves out the last seven rules above
+            (the second run of the space rules, the interpunct rule, the
+            Hangul quote rule, the second outer quote pass, the tatweel rule,
+            NFC and the invisible character rule). A caller that cuts the
+            value to a length limit passes ``False`` and runs, on the cut
+            value, :func:`remove_spaces_next_to_chinese`,
+            :func:`replace_araea_with_middle_dot`,
+            :func:`remove_quotes_next_to_hangul`,
+            :func:`remove_exposed_outer_quotes`, :func:`remove_arabic_tatweel`,
+            :func:`compose_unicode` and
+            :func:`remove_invisible_format_characters`, in that order: each
+            can change a value's length (NFC can lengthen it), so run before
+            the cut they let two spellings cut to one key get different ones.
 
     Returns:
         Normalized entity name
@@ -7000,35 +7306,8 @@ def normalize_extracted_info(
     # break between two Chinese characters is content and stays.
     name = remove_spaces_next_to_chinese(name, multiline=multiline)
 
-    # Remove outer quotes
-    if len(name) >= 2:
-        # Handle double quotes
-        if name.startswith('"') and name.endswith('"'):
-            inner_content = name[1:-1]
-            if '"' not in inner_content:  # No double quotes inside
-                name = inner_content
-
-        # Handle single quotes
-        if name.startswith("'") and name.endswith("'"):
-            inner_content = name[1:-1]
-            if "'" not in inner_content:  # No single quotes inside
-                name = inner_content
-
-        # Handle Chinese-style double quotes
-        if name.startswith("“") and name.endswith("”"):
-            inner_content = name[1:-1]
-            if "“" not in inner_content and "”" not in inner_content:
-                name = inner_content
-        if name.startswith("‘") and name.endswith("’"):
-            inner_content = name[1:-1]
-            if "‘" not in inner_content and "’" not in inner_content:
-                name = inner_content
-
-        # Handle Chinese-style book title mark
-        if name.startswith("《") and name.endswith("》"):
-            inner_content = name[1:-1]
-            if "《" not in inner_content and "》" not in inner_content:
-                name = inner_content
+    # Remove outer quotes and book title marks
+    name = _remove_outer_quote_pairs(name)
 
     removed_inner_quotes = False
     if remove_inner_quotes:
@@ -7056,19 +7335,9 @@ def normalize_extracted_info(
     # Remove spaces from the beginning and end of the text
     name = name.strip()
 
-    # Filter out pure numeric content with length < 3
-    if len(name) < 3 and re.match(r"^[0-9]+$", name):
-        return ""
-
-    def should_filter_by_dots(text):
-        """
-        Check if the string consists only of dots and digits, with at least one dot
-        Filter cases include: 1.2.3, 12.3, .123, 123., 12.3., .1.23 etc.
-        """
-        return all(c.isdigit() or c == "." for c in text) and "." in text
-
-    if len(name) < 6 and should_filter_by_dots(name):
-        # Filter out mixed numeric and dot content with length < 6, requiring at least one dot
+    # Filter out short numeric content: digits only with length < 3, or
+    # digits and dots (at least one dot) with length < 6
+    if _is_filtered_numeric_name(name):
         return ""
 
     # Removing the inner quotes can leave a space the rules above ran too early
@@ -7084,6 +7353,32 @@ def normalize_extracted_info(
     # (final_space_pass=False), so the merge-only rule holds for the cut key.
     if final_space_pass and removed_inner_quotes and not multiline:
         name = remove_spaces_next_to_chinese(name)
+
+    # The interpunct rule runs last for the same reason: it is a function of
+    # the previous result, so it only merges names. It makes a name shorter in
+    # bytes, so a caller that cuts the value to a byte limit runs it after the
+    # cut instead (final_space_pass=False). Unlike the pass above it does not
+    # wait for a removed quote: the letter comes from the source text, so every
+    # identifier (remove_inner_quotes) gets it.
+    if final_space_pass and remove_inner_quotes and not multiline:
+        name = replace_araea_with_middle_dot(name)
+        # Same reasoning: it only merges, and it shortens a name.
+        name = remove_quotes_next_to_hangul(name)
+        # The outer quote rule above ran before the inner quote removal and
+        # the strip, so a pair they exposed at the edges was left in place.
+        # Remove it now. Last of all: the passes above remove marks too, so
+        # only here is it a function of the previous result.
+        name = remove_exposed_outer_quotes(name)
+        # The tatweel rule removes no quote, so it can run after that pass
+        # and still leave nothing for it to find.
+        name = remove_arabic_tatweel(name)
+        # NFC changes no quote, space or tatweel. Last, so it only merges.
+        name = compose_unicode(name)
+        # Removing an invisible character can expose a quote pair, a space
+        # next to Chinese or a combining mark that NFC would have composed,
+        # which the rules above no longer see: accepted, it only leaves names
+        # apart. Last, so it only merges.
+        name = remove_invisible_format_characters(name)
 
     return name
 
@@ -7555,15 +7850,22 @@ def repair_vlm_json_escape_damage_nested(obj: Any, *, context: str = "") -> Any:
 
 
 # Opening fence only: CommonMark backtick or tilde fence (3+), optional json
-# tag. Possessive quantifiers keep the match linear; the closing fence is found
+# tag, or another info string (```jsonc, ~~~text) when the line ends after it.
+# Spaces between the fence and the info string are skipped, as in CommonMark,
+# so ``` json strips like ```json.
+# The info string stops at a JSON opener or quote, so a value glued to the tag
+# (```jsonc{"a":1}) stays in the body for tolerant_load_json_dict to recover.
+# Possessive quantifiers keep the match linear; the closing fence is found
 # with rstrip in strip_markdown_code_fence, never by a backtracking body group.
 _CODE_FENCE_OPEN_PATTERN = re.compile(
-    r"\s*+(?P<fence>`{3,}+|~{3,}+)(?:[jJ][sS][oO][nN](?![A-Za-z0-9_]))?[ \t]*+(?:\r?\n)?"
+    r"\s*+(?P<fence>`{3,}+|~{3,}+)[ \t]*+"
+    r'(?:[jJ][sS][oO][nN](?![A-Za-z0-9_])|[A-Za-z][^\s`~{\["]*+(?=[ \t]*+\r?\n))?'
+    r"[ \t]*+(?:\r?\n)?"
 )
 
 
 def strip_markdown_code_fence(text: str) -> str:
-    """Strip a surrounding markdown code fence (``` / ```` / ~~~, optional json tag).
+    """Strip a surrounding markdown code fence (``` / ```` / ~~~, optional info string).
 
     Why: LLM training priors strongly associate "JSON output" with fenced code
     blocks, so providers routinely wrap responses despite explicit instructions
@@ -7860,6 +8162,80 @@ def pick_by_weighted_polling(
     return selected_chunks
 
 
+# A 768-dimensional embedding decoded to a list of Python floats takes about
+# 24 KiB. Limit live vectors to one ~24 MiB batch at that dimension.
+_CHUNK_VECTOR_BATCH_SIZE = 1024
+
+
+async def _rank_chunk_vectors(
+    chunk_ids: list[str],
+    chunks_vdb: "BaseVectorStorage",
+    query_embedding: np.ndarray,
+    limit: int,
+) -> list[str]:
+    """Rank ordered, unique candidates without retaining all their vectors."""
+    # The worst candidate is at the root. At equal scores evict the later
+    # occurrence first, regardless of the order returned by the store.
+    winners: list[tuple[float, int]] = []
+    missing_count = 0
+    missing_sample: list[str] = []
+    for start in range(0, len(chunk_ids), _CHUNK_VECTOR_BATCH_SIZE):
+        # In-memory stores can complete a read without yielding to the loop.
+        await _cooperative_yield(start, every=_CHUNK_VECTOR_BATCH_SIZE)
+        batch = chunk_ids[start : start + _CHUNK_VECTOR_BATCH_SIZE]
+        vectors = await chunks_vdb.get_vectors_by_ids(batch)
+        for position, chunk_id in enumerate(batch, start):
+            if chunk_id not in vectors:
+                missing_count += 1
+                if len(missing_sample) < 5:
+                    missing_sample.append(chunk_id)
+                continue
+            if missing_count:
+                # Finish counting for the diagnostic, but any missing vector
+                # already means callers must fall back to WEIGHT.
+                continue
+
+            try:
+                # Convert list-backed vectors only once for dot and norm.
+                score = cosine_similarity(
+                    query_embedding, np.asarray(vectors[chunk_id])
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Vector similarity chunk selection: failed to calculate similarity for chunk {chunk_id}: {e}"
+                )
+                continue
+            entry = (score, -position)
+            if len(winners) < limit:
+                heapq.heappush(winners, entry)
+            else:
+                heapq.heappushpop(winners, entry)
+
+        # Rebinding on the next iteration would keep two batches live.
+        del vectors
+
+    if missing_count == len(chunk_ids):
+        logger.warning(
+            "Vector similarity chunk selection: no vectors retrieved from chunks_vdb"
+        )
+        return []
+
+    if missing_count:
+        logger.warning(
+            "Vector similarity chunk selection: data inconsistency detected "
+            "(expected %s, retrieved %s, missing %s). Falling back to WEIGHT method. "
+            "Missing chunk IDs (sample): %s. "
+            "Vector/text storages may be out of sync; consider re-embedding or repairing.",
+            len(chunk_ids),
+            len(chunk_ids) - missing_count,
+            missing_count,
+            missing_sample,
+        )
+        return []
+
+    return [chunk_ids[-neg_index] for _, neg_index in sorted(winners, reverse=True)]
+
+
 async def pick_by_vector_similarity(
     query: str,
     text_chunks_storage: "BaseKVStorage",
@@ -7873,7 +8249,15 @@ async def pick_by_vector_similarity(
     Vector similarity-based text chunk selection algorithm.
 
     This algorithm selects text chunks based on cosine similarity between
-    the query embedding and text chunk embeddings.
+    the query embedding and text chunk embeddings. Read vectors in batches
+    and keep a single top-k across all batches, breaking ties by first
+    occurrence in the candidate list.
+
+    Accepted residue: the batched reads share no snapshot, so a vector
+    re-embedded between two reads can rank one batch on the old vector and
+    another on the new. This only reorders candidates of the same query and
+    heals on the next query. Once a vector is missing, the remaining batches
+    are still read so the inconsistency warning reports the full count.
 
     Args:
         query: User's original query string
@@ -7927,65 +8311,9 @@ async def pick_by_vector_similarity(
                 "Using pre-computed query embedding for vector similarity chunk selection"
             )
 
-        # Get chunk embeddings from vector database
-        chunk_vectors = await chunks_vdb.get_vectors_by_ids(all_chunk_ids)
-        logger.debug(
-            f"Vector similarity chunk selection: {len(chunk_vectors)} chunk vectors Retrieved"
+        selected_chunks = await _rank_chunk_vectors(
+            all_chunk_ids, chunks_vdb, np.asarray(query_embedding), num_of_chunks
         )
-
-        if not chunk_vectors:
-            logger.warning(
-                "Vector similarity chunk selection: no vectors retrieved from chunks_vdb"
-            )
-            return []
-
-        if len(chunk_vectors) != len(all_chunk_ids):
-            # A referenced chunk with no stored vector signals an inconsistency
-            # between the graph/text stores and the vector store. Keep the
-            # existing safety behavior: abort vector ranking so callers can fall
-            # back to the WEIGHT method, but make the mismatch easier to observe
-            # and repair by logging counts and a bounded sample of missing IDs.
-            expected = len(all_chunk_ids)
-            retrieved = len(chunk_vectors)
-            missing_ids = [
-                chunk_id for chunk_id in all_chunk_ids if chunk_id not in chunk_vectors
-            ]
-            sample = missing_ids[:5]
-            logger.warning(
-                "Vector similarity chunk selection: data inconsistency detected "
-                "(expected %s, retrieved %s, missing %s). Falling back to WEIGHT method. "
-                "Missing chunk IDs (sample): %s. "
-                "Vector/text storages may be out of sync; consider re-embedding or repairing.",
-                expected,
-                retrieved,
-                expected - retrieved,
-                sample,
-            )
-            return []
-
-        # Calculate cosine similarities
-        similarities = []
-        valid_vectors = 0
-        for chunk_id in all_chunk_ids:
-            if chunk_id in chunk_vectors:
-                chunk_embedding = chunk_vectors[chunk_id]
-                try:
-                    # Calculate cosine similarity
-                    similarity = cosine_similarity(query_embedding, chunk_embedding)
-                    similarities.append((chunk_id, similarity))
-                    valid_vectors += 1
-                except Exception as e:
-                    logger.warning(
-                        f"Vector similarity chunk selection: failed to calculate similarity for chunk {chunk_id}: {e}"
-                    )
-            else:
-                logger.warning(
-                    f"Vector similarity chunk selection:  no vector found for chunk {chunk_id}"
-                )
-
-        # Sort by similarity (highest first) and select top num_of_chunks
-        similarities.sort(key=lambda x: x[1], reverse=True)
-        selected_chunks = [chunk_id for chunk_id, _ in similarities[:num_of_chunks]]
 
         logger.debug(
             f"Vector similarity chunk selection: {len(selected_chunks)} chunks from {len(all_chunk_ids)} candidates"
@@ -8128,6 +8456,17 @@ async def _rerank_documents(
     as a legacy document, wherever it appears: a legacy document whose own
     metadata uses both keys is therefore dropped, and when every row looks like
     that the original order is kept.
+
+    A reranker sees only the chunk texts, so a legacy document whose ``content``
+    equals exactly one of them takes that chunk's other fields (``chunk_id``,
+    ``file_path``, ...), with the reranker's own fields winning. A text shared
+    by several chunks, a rewritten text, or a ``chunk_id`` / ``file_path`` that
+    disagrees with the chunk leaves the document as the reranker returned it.
+    A legacy ``rerank_score`` is optional because the row order is the ranking:
+    a missing or null score means unscored, and the document is kept without one.
+    Any other score follows the same finite-number rules as an indexed score.
+    Rows with an invalid score are discarded before the format is chosen and
+    before ``top_n`` is applied.
     """
     if not enable_rerank or not retrieved_docs:
         return retrieved_docs, False
@@ -8154,9 +8493,17 @@ async def _rerank_documents(
             document_texts.append(content)
 
         # Custom rerank functions bypass generic_rerank_api's check, and the
-        # legacy-format slice below would treat a negative top_n as "drop N".
+        # slice below would treat a negative top_n as "drop N".
         if top_n is not None and top_n < 0:
             raise ValueError(f"top_n must be non-negative, got {top_n}")
+
+        # Which chunk each text came from, None when several share it. Built
+        # before the call: the reranker receives document_texts itself and may
+        # reorder it in place.
+        source_by_text: dict[str, dict | None] = {}
+        for text, source in zip(document_texts, retrieved_docs):
+            if isinstance(text, str):
+                source_by_text[text] = None if text in source_by_text else source
 
         # Call the new rerank function that returns index-based results
         rerank_results = await rerank_func(
@@ -8167,40 +8514,23 @@ async def _rerank_documents(
 
         # Process rerank results based on return format
         if rerank_results and len(rerank_results) > 0:
-            # A legacy document may carry its own index metadata. Only a
-            # usable index/score pair identifies an indexed reranker result.
+            # The first usable row selects the format. A legacy document
+            # may carry its own index metadata without a relevance_score.
+            best_by_index: dict[int, dict] = {}
+            reranked_docs: list[dict] = []
             for result in rerank_results:
                 if not isinstance(result, dict):
                     continue
                 if "index" in result and "relevance_score" in result:
-                    normalized, _ = normalize_rerank_result(result, len(retrieved_docs))
-                    if normalized is None:
+                    if reranked_docs:
                         continue
-                    indexed = True
-                    break
-                if isinstance(result.get("content"), str):
-                    indexed = False
-                    break
-            else:
-                logger.warning(
-                    "Rerank returned no usable results, using original chunks"
-                )
-                return retrieved_docs, False
-
-            if indexed:
-                # New format: [{"index": 0, "relevance_score": 0.85}, ...]
-                # One entry per document: a repeated index would otherwise
-                # take several chunk_top_k slots. Keep its highest score,
-                # as chunk score aggregation does, because provider order
-                # is not trusted (see the sort below).
-                best_by_index: dict[int, dict] = {}
-                for result in rerank_results:
                     normalized_result, _ = normalize_rerank_result(
                         result, len(retrieved_docs)
                     )
                     if normalized_result is None:
                         continue
 
+                    # Keep each index's highest score in a single top_n slot.
                     index = normalized_result["index"]
                     relevance_score = normalized_result["relevance_score"]
                     kept = best_by_index.get(index)
@@ -8212,13 +8542,26 @@ async def _rerank_documents(
                     doc["rerank_score"] = relevance_score
                     best_by_index[index] = doc
 
-                reranked_docs = list(best_by_index.values())
-                if not reranked_docs:
-                    logger.warning(
-                        "Rerank returned no usable results, using original chunks"
-                    )
-                    return retrieved_docs, False
+                elif not best_by_index and isinstance(result.get("content"), str):
+                    # Recover metadata before validating the score, since it
+                    # may come from either the reranker or the original chunk.
+                    source = source_by_text.get(result["content"])
+                    if source is not None and all(
+                        key not in result or result[key] == source.get(key)
+                        for key in ("chunk_id", "file_path")
+                    ):
+                        result = {**source, **result}
+                    raw_score = result.get("rerank_score")
+                    doc = {k: v for k, v in result.items() if k != "rerank_score"}
+                    if raw_score is not None:
+                        score, _ = _normalize_rerank_score(raw_score)
+                        if score is None:
+                            continue
+                        doc["rerank_score"] = score
+                    reranked_docs.append(doc)
 
+            if best_by_index:
+                reranked_docs = list(best_by_index.values())
                 # Sort by score instead of trusting the provider already
                 # returned results in relevance order: callers slice this
                 # list positionally (chunk_top_k truncation), so an
@@ -8229,18 +8572,19 @@ async def _rerank_documents(
                 logger.info(
                     f"Successfully reranked: {len(reranked_docs)} chunks from {len(retrieved_docs)} original chunks"
                 )
-                return reranked_docs, True
-            else:
-                # Legacy results carry document text directly, in rank order.
-                reranked_docs = [
-                    result
-                    for result in rerank_results
-                    if isinstance(result, dict)
-                    and isinstance(result.get("content"), str)
-                    and not ("index" in result and "relevance_score" in result)
-                ]
+            elif reranked_docs:
                 logger.info(f"Using legacy rerank format: {len(reranked_docs)} chunks")
-                return (reranked_docs[:top_n] if top_n else reranked_docs), True
+            else:
+                logger.warning(
+                    "Rerank returned no usable results, using original chunks"
+                )
+                return retrieved_docs, False
+
+            # A custom reranker may return every document despite top_n.
+            # Limit only after deduplication and sorting for indexed results.
+            if top_n is not None and len(reranked_docs) > top_n:
+                reranked_docs = reranked_docs[:top_n]
+            return reranked_docs, True
         else:
             logger.warning("Rerank returned empty results, using original chunks")
             return retrieved_docs, False
@@ -8263,12 +8607,21 @@ def normalize_rerank_result(
         return None, "not an object"
 
     index = result.get("index")
-    if isinstance(index, bool) or not isinstance(index, int):
+    # numbers.Integral also covers NumPy integers (e.g. from np.argsort in a
+    # custom rerank function), which are not int subclasses.
+    if isinstance(index, bool) or not isinstance(index, numbers.Integral):
         return None, "invalid index"
+    index = int(index)
     if not 0 <= index < max_index:
         return None, "index out of range"
 
-    score_value = result.get("relevance_score")
+    score, reason = _normalize_rerank_score(result.get("relevance_score"))
+    if score is None:
+        return None, reason
+    return {"index": index, "relevance_score": score}, None
+
+
+def _normalize_rerank_score(score_value: Any) -> tuple[float | None, str | None]:
     if isinstance(score_value, bool):
         return None, "invalid relevance score"
 
@@ -8279,7 +8632,18 @@ def normalize_rerank_result(
     if not math.isfinite(score):
         return None, "non-finite relevance score"
 
-    return {"index": index, "relevance_score": score}, None
+    return score, None
+
+
+def record_chunk_stage(
+    diagnostics: dict | None, stage: str, chunks: list[dict]
+) -> None:
+    """Append the chunk IDs surviving ``stage``; no-op when diagnostics is None."""
+    if diagnostics is None:
+        return
+    diagnostics.setdefault("stages", {})[stage] = [
+        c.get("chunk_id") or c.get("id") for c in chunks
+    ]
 
 
 async def process_chunks_unified(
@@ -8291,6 +8655,7 @@ async def process_chunks_unified(
     chunk_token_limit: int = None,  # Add parameter for dynamic token limit
     progress_callback=None,
     rerank_outcome: dict | None = None,
+    diagnostics: dict | None = None,
 ) -> list[dict]:
     """
     Unified processing for text chunks: deduplication, chunk_top_k limiting, reranking, and token truncation.
@@ -8314,17 +8679,26 @@ async def process_chunks_unified(
     """
     if rerank_outcome is not None:
         rerank_outcome["applied"] = False
+    # Recorded before the empty exit: a graph-only context merges no chunks,
+    # and without ``merged: []`` its lone empty final_context would read as
+    # a token-budget failure.
+    record_chunk_stage(diagnostics, "merged", unique_chunks)
     if not unique_chunks:
         return []
 
     origin_count = len(unique_chunks)
+    # ``QueryParam.chunk_top_k=None`` means "use ``top_k``", as in
+    # ``_get_vector_context``. In the graph modes the merged list also holds the
+    # entity and relation chunks, so treating None as "no limit" here would let
+    # far more than ``top_k`` chunks reach the reranker and the prompt.
+    chunk_limit = query_param.chunk_top_k or query_param.top_k
 
     # 1. Apply reranking if enabled and query is provided
     reranked = False
     if query_param.enable_rerank and query and unique_chunks:
         if progress_callback:
             await progress_callback("reranking")
-        rerank_top_k = query_param.chunk_top_k or len(unique_chunks)
+        rerank_top_k = chunk_limit or len(unique_chunks)
         unique_chunks, reranked = await _rerank_documents(
             query=query,
             retrieved_docs=unique_chunks,
@@ -8334,6 +8708,9 @@ async def process_chunks_unified(
         )
         if rerank_outcome is not None:
             rerank_outcome["applied"] = reranked
+        if reranked:
+            # _rerank_documents enforces top_n before the score filter below.
+            record_chunk_stage(diagnostics, "after_rerank_top_n", unique_chunks)
 
     # 2. Filter by minimum rerank score after a successful rerank
     if reranked and unique_chunks:
@@ -8358,15 +8735,20 @@ async def process_chunks_unified(
                     f"Rerank filtering: {len(unique_chunks)} chunks remained (min rerank score: {min_rerank_score})"
                 )
             if not unique_chunks:
+                record_chunk_stage(diagnostics, "after_rerank", [])
                 return []
 
-    # 3. Apply chunk_top_k limiting if specified
-    if query_param.chunk_top_k is not None and query_param.chunk_top_k > 0:
-        if len(unique_chunks) > query_param.chunk_top_k:
-            unique_chunks = unique_chunks[: query_param.chunk_top_k]
+    record_chunk_stage(diagnostics, "after_rerank", unique_chunks)
+
+    # 3. Apply the chunk_top_k limit (top_k when chunk_top_k is None)
+    if chunk_limit is not None and chunk_limit > 0:
+        if len(unique_chunks) > chunk_limit:
+            unique_chunks = unique_chunks[:chunk_limit]
         logger.debug(
             f"Kept chunk_top-k: {len(unique_chunks)} chunks (deduplicated original: {origin_count})"
         )
+
+    record_chunk_stage(diagnostics, "after_top_k", unique_chunks)
 
     # 4. Token-based final truncation
     tokenizer = global_config.get("tokenizer")
@@ -8407,6 +8789,8 @@ async def process_chunks_unified(
                 f"chunks (available for chunks: {chunk_token_limit} tokens, "
                 f"source: {source_type}); {hint}"
             )
+
+    record_chunk_stage(diagnostics, "after_token_truncation", unique_chunks)
 
     # 5. add id field to each chunk
     final_chunks = []
@@ -8745,9 +9129,19 @@ def fix_tuple_delimiter_corruption(
         record,
     )
 
-    # Fix: <#>, <#|>, <|#> -> <|#|> (missing one or both pipes)
+    # Fix: <#|>, <|#> -> <|#|> (missing one pipe)
     record = re.sub(
-        rf"<\|?{escaped_delimiter_core}\|?>",
+        rf"<\|{escaped_delimiter_core}>|<{escaped_delimiter_core}\|>",
+        tuple_delimiter,
+        record,
+    )
+
+    # Fix: <#> -> <|#|> (missing both pipes; glued on the left only, keep
+    # free-text "a <#> b" such as pgvector's inner-product operator). As for
+    # "<||" below, the left \S tells a separator (type<#> desc) from a spaced
+    # free-text mention; a right-hand anchor would also drop "type<#> desc".
+    record = re.sub(
+        rf"(?<=\S)<{escaped_delimiter_core}>",
         tuple_delimiter,
         record,
     )

@@ -605,6 +605,55 @@ class TestKVStorage:
             mock_client.indices.create.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "existing_mapping, expect_put",
+        [
+            pytest.param(None, False, id="created"),
+            pytest.param({}, True, id="legacy_index_updated"),
+            pytest.param({"date_detection": False}, False, id="already_off"),
+        ],
+    )
+    async def test_initialize_turns_date_detection_off(
+        self, global_config, embed_func, mock_client, existing_mapping, expect_put
+    ):
+        """Date detection would type ``entity_names`` from an entity named
+        like a date: a new index is created without it, and an index created
+        by an older release has it turned off in place. The server behavior
+        is pinned in test_opensearch_kv_create_time_integration.py."""
+        s = self._make(global_config, embed_func)
+        if existing_mapping is not None:
+            mock_client.indices.exists = AsyncMock(return_value=True)
+            mock_client.indices.get_mapping = AsyncMock(
+                return_value={
+                    s._index_name: {
+                        "mappings": {
+                            **existing_mapping,
+                            "_meta": _workspace_index_meta(
+                                s.workspace, s.final_namespace
+                            ),
+                        }
+                    }
+                }
+            )
+        mock_client.indices.put_mapping = AsyncMock()
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            await s.initialize()
+        if existing_mapping is None:
+            mappings = mock_client.indices.create.call_args.kwargs["body"]["mappings"]
+            assert (mappings["dynamic"], mappings["date_detection"]) == (True, False)
+        else:
+            mock_client.indices.create.assert_not_awaited()
+        # The created index is also adopted (a ``_meta`` put); count only
+        # the puts that touch date detection.
+        puts = [
+            c.kwargs
+            for c in mock_client.indices.put_mapping.await_args_list
+            if "date_detection" in c.kwargs["body"]
+        ]
+        expected = [{"index": s._index_name, "body": {"date_detection": False}}]
+        assert puts == (expected if expect_put else [])
+
+    @pytest.mark.asyncio
     async def test_get_by_id(self, global_config, embed_func, mock_client):
         mock_client.mget = AsyncMock(
             return_value={
@@ -2195,7 +2244,18 @@ class TestDocStatusStorage:
             assert body["query"] == {"terms": {"status": ["processed", "failed"]}}
 
     @pytest.mark.asyncio
-    async def test_get_docs_paginated(self, global_config, embed_func, mock_client):
+    @pytest.mark.parametrize(
+        "sort_field, primary_sort",
+        [
+            ("updated_at", "updated_at"),
+            # ``_id`` is not sortable once ``indices.id_field_data.enabled``
+            # is off; the id column must sort on the mirrored keyword.
+            ("id", "__mirrored_id"),
+        ],
+    )
+    async def test_get_docs_paginated(
+        self, global_config, embed_func, mock_client, sort_field, primary_sort
+    ):
         """Page 1 returns results directly without search_after."""
         mock_client.count = AsyncMock(return_value={"count": 50})
         mock_client.search = AsyncMock(
@@ -2223,7 +2283,9 @@ class TestDocStatusStorage:
         with patch.object(ClientManager, "get_client", return_value=mock_client):
             s = self._make(global_config, embed_func)
             await s.initialize()
-            docs, total = await s.get_docs_paginated(page=1, page_size=10)
+            docs, total = await s.get_docs_paginated(
+                page=1, page_size=10, sort_field=sort_field
+            )
             assert total == 50
             assert len(docs) == 1
             assert docs[0][0] == "d1"
@@ -2233,6 +2295,7 @@ class TestDocStatusStorage:
                 "body"
             ) or mock_client.search.call_args[1].get("body", {})
             assert "search_after" not in body
+            assert body["sort"][0] == {primary_sort: {"order": "desc"}}
 
     @pytest.mark.asyncio
     async def test_get_docs_paginated_page2_uses_search_after(
@@ -2641,6 +2704,25 @@ class TestDocStatusStorage:
             assert await s.get_all_status_counts() == {}
             assert s._index_ready is False
             assert mock_client.search.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["get_status_counts", "get_all_status_counts"])
+    async def test_status_counts_raise_on_search_failure(
+        self, global_config, embed_func, mock_client, method
+    ):
+        # Only a missing index means "no documents". Any other failure must
+        # raise: ``{}`` reads as zero documents to /documents/status_counts
+        # and /metrics, which then report no failed documents and no error.
+        mock_client.search = AsyncMock(
+            side_effect=OpenSearchException("search_phase_execution_exception")
+        )
+        with patch.object(ClientManager, "get_client", return_value=mock_client):
+            s = self._make(global_config, embed_func)
+            await s.initialize()
+
+            with pytest.raises(OpenSearchException, match="search_phase"):
+                await getattr(s, method)()
+            assert s._index_ready is True
 
 
 # ---------------------------------------------------------------------------
@@ -5230,10 +5312,16 @@ class TestVectorStorageBatching:
                 assert len(vecs["v1"]) == 128
                 assert embed_func.call_count == 1
                 mock_client.mget.assert_not_awaited()
+                # Neither the first read nor a cache hit may edit the upsert.
+                expected = vecs["v1"].copy()
+                vecs["v1"][0] = -1.0
+                cached = await s.get_vectors_by_ids(["v1"])
+                assert cached["v1"] == expected
+                cached["v1"][1] = -2.0
                 await s.index_done_callback()
                 assert embed_func.call_count == 1
                 actions = mock_bulk.call_args[0][1]
-                assert actions[0]["_source"]["vector"] == vecs["v1"]
+                assert actions[0]["_source"]["vector"] == expected
 
     @pytest.mark.asyncio
     async def test_finalize_flushes_pending_ops(

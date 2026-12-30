@@ -32,6 +32,8 @@ pytestmark = pytest.mark.offline
         ({"base_url": "http://"}, "host"),
         ({"base_url": "http://user:pass@localhost:9621"}, "credentials"),
         ({"base_url": "http://localhost:9621?a=1"}, "query string"),
+        ({"base_url": "http://localhost:9621/api?"}, "query string"),
+        ({"base_url": "http://localhost:9621/api#"}, "fragment"),
         ({"base_url": "http://localhost:9621/has space"}, "whitespace"),
         ({"base_url": "http://[::1"}, "not a valid URL"),
         ({"base_url": "http://localhost:99999"}, "not a valid URL"),
@@ -49,11 +51,11 @@ def test_client_config_rejects_invalid_values(kwargs: dict[str, Any], match: str
 
 def test_client_config_normalizes_and_hides_api_key():
     cfg = LightRAGClientConfig(
-        base_url="http://127.0.0.1:9621/prefix/",
+        base_url="http://127.0.0.1:9621/prefix%3F%23/",
         api_key="  secret-key-xyz  ",
         timeout_seconds=45,
     )
-    assert cfg.base_url == "http://127.0.0.1:9621/prefix"
+    assert cfg.base_url == "http://127.0.0.1:9621/prefix%3F%23"
     assert cfg.api_key == "secret-key-xyz"
     assert cfg.timeout_seconds == 45.0
     assert "secret-key-xyz" not in repr(cfg)
@@ -78,10 +80,10 @@ def test_client_config_normalizes_and_hides_api_key():
                 "mode": "local",
                 "top_k": 17,
                 "chunk_top_k": 9,
-                "response_type": "Bullet Points",
-                "hl_keywords": ["indexing"],
-                "ll_keywords": ["LightRAG"],
-                "user_prompt": "Be concise",
+                "response_type": "  Bullet Points\n",
+                "hl_keywords": [" indexing"],
+                "ll_keywords": ["LightRAG\t"],
+                "user_prompt": "  Be concise  ",
                 "enable_rerank": False,
                 "include_references": False,
                 "include_chunk_content": True,
@@ -95,10 +97,10 @@ def test_client_config_normalizes_and_hides_api_key():
                 "mode": "local",
                 "top_k": 17,
                 "chunk_top_k": 9,
-                "response_type": "Bullet Points",
-                "hl_keywords": ["indexing"],
-                "ll_keywords": ["LightRAG"],
-                "user_prompt": "Be concise",
+                "response_type": "  Bullet Points\n",
+                "hl_keywords": [" indexing"],
+                "ll_keywords": ["LightRAG\t"],
+                "user_prompt": "  Be concise  ",
                 "enable_rerank": False,
                 "include_references": False,
                 "include_chunk_content": True,
@@ -121,7 +123,7 @@ def test_client_config_normalizes_and_hides_api_key():
                 "mode": "hybrid",
                 "top_k": 13,
                 "chunk_top_k": 7,
-                "hl_keywords": ["RAG"],
+                "hl_keywords": ["RAG "],
                 "ll_keywords": ["Neo4j"],
                 "enable_rerank": True,
                 "max_entity_tokens": 1200,
@@ -136,7 +138,7 @@ def test_client_config_normalizes_and_hides_api_key():
                 "mode": "hybrid",
                 "top_k": 13,
                 "chunk_top_k": 7,
-                "hl_keywords": ["RAG"],
+                "hl_keywords": ["RAG "],
                 "ll_keywords": ["Neo4j"],
                 "enable_rerank": True,
                 "max_entity_tokens": 1200,
@@ -235,13 +237,13 @@ def test_client_config_normalizes_and_hides_api_key():
         ),
         (
             "delete_documents",
-            (["doc-1", "doc-2"],),
+            (["receipt-17", " receipt-17 "],),
             {"delete_llm_cache": True},
             "DELETE",
             "/api/documents/delete_document",
             {},
             {
-                "doc_ids": ["doc-1", "doc-2"],
+                "doc_ids": ["receipt-17", " receipt-17 "],
                 "delete_file": False,
                 "delete_llm_cache": True,
             },
@@ -424,6 +426,7 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         ("query", ("   ",), {}, "'query'"),
         ("query", ("hi",), {"mode": "bogus"}, "'mode'"),
         ("query", ("hi",), {"top_k": True}, "'top_k'"),
+        ("query", ("Explain indexing",), {"response_type": " \t\n"}, "'response_type'"),
         ("retrieve", ("hi",), {"mode": "bypass"}, "'mode'"),
         ("search_graph_labels", ("a",), {"limit": "20"}, "'limit'"),
         ("get_knowledge_graph", ("a",), {"max_depth": False}, "'max_depth'"),
@@ -435,6 +438,21 @@ async def test_client_upload_file_track_status_and_status_aggregation(tmp_path: 
         ("delete_documents", ([],), {}, "doc_ids"),
         ("delete_documents", ("doc-1",), {}, "doc_ids"),
         ("delete_documents", (["doc-1", " "],), {}, "'doc_id'"),
+        ("delete_documents", (["doc-1"],), {"delete_file": "false"}, "'delete_file'"),
+        (
+            "delete_documents",
+            (["doc-1"],),
+            {"delete_llm_cache": 1},
+            "'delete_llm_cache'",
+        ),
+        (
+            "clear_documents",
+            (),
+            {"delete_parsed_files": "false"},
+            "'delete_parsed_files'",
+        ),
+        ("clear_documents", (), {"clear_llm_cache": None}, "'clear_llm_cache'"),
+        ("clear_documents", (), {"timeout_seconds": 0}, "timeout_seconds"),
     ],
 )
 async def test_client_validation_fails_before_http_request(
@@ -486,6 +504,34 @@ async def test_upload_file_rejects_missing_directory_or_unreadable_path(
         await client.upload_file(locked)
 
 
+async def test_status_failure_drains_other_requests(monkeypatch):
+    client = LightRAGClient(LightRAGClientConfig())
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    pending: set[str] = set()
+
+    async def request(method, path):
+        if path == "/health":
+            await ready.wait()
+            raise LightRAGAPIError(503, "maintenance", path)
+        pending.add(path)
+        if len(pending) == 2:
+            ready.set()
+        try:
+            await release.wait()
+        finally:
+            pending.remove(path)
+
+    monkeypatch.setattr(client, "_request", request)
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(LightRAGAPIError, match="maintenance"):
+                await client.status()
+        assert not pending
+    finally:
+        release.set()
+
+
 async def test_client_maps_http_and_timeout_errors_and_respects_external_session():
     async def handle_401(_request: web.Request) -> web.Response:
         return web.json_response({"detail": "Invalid API Key"}, status=401)
@@ -499,10 +545,18 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
     async def handle_bad_json(_request: web.Request) -> web.Response:
         return web.Response(text="not-json", status=200, content_type="text/plain")
 
+    async def handle_empty(_request: web.Request) -> web.Response:
+        return web.Response(status=200)
+
+    async def handle_bad_gateway(_request: web.Request) -> web.Response:
+        return web.Response(status=502, body=b"upstream: caf\xe9")
+
     app = web.Application()
     app.router.add_get("/health", handle_401)
     app.router.add_post("/query", handle_422)
+    app.router.add_post("/query/data", handle_empty)
     app.router.add_get("/documents/status_counts", handle_bad_json)
+    app.router.add_get("/documents/pipeline_status", handle_bad_gateway)
 
     async with TestServer(app) as server:
         cfg = LightRAGClientConfig(
@@ -519,8 +573,38 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
             with pytest.raises(LightRAGAPIError, match="body.query: Field required"):
                 await client.query("hello")
 
-            with pytest.raises(LightRAGAPIError, match="expected JSON"):
-                await client.get_status_counts()
+            with pytest.raises(LightRAGAPIError, match="expected JSON.*empty") as empty:
+                await client.retrieve("hello")
+            assert empty.value.status == 200
+            assert empty.value.path == "/query/data"
+
+            with pytest.raises(LightRAGAPIError) as gateway:
+                await client.get_pipeline_status()
+            assert gateway.value.status == 502
+            assert gateway.value.path == "/documents/pipeline_status"
+            assert gateway.value.detail == "upstream: caf\ufffd"
+
+        async with aiohttp.ClientSession(raise_for_status=True) as external_session:
+            async with LightRAGClient(cfg, session=external_session) as client:
+                with pytest.raises(LightRAGAPIError) as exc_422:
+                    await client.query("hello")
+                assert exc_422.value.status == 422
+                assert exc_422.value.path == "/query"
+                assert exc_422.value.detail == "body.query: Field required"
+            assert not external_session.closed
+            with pytest.raises(aiohttp.ClientResponseError, match="401"):
+                await external_session.get(server.make_url("/health"))
+
+        checked_statuses: list[int] = []
+
+        async def record_status(response: aiohttp.ClientResponse) -> None:
+            checked_statuses.append(response.status)
+
+        async with aiohttp.ClientSession(raise_for_status=record_status) as session:
+            async with LightRAGClient(cfg, session=session) as client:
+                with pytest.raises(LightRAGAPIError, match="expected JSON"):
+                    await client.get_status_counts()
+            assert checked_statuses == [200]
 
     limits: list[float | None] = []
 
@@ -547,8 +631,3 @@ async def test_client_maps_http_and_timeout_errors_and_respects_external_session
     with pytest.raises(LightRAGConnectionError, match="after 30s"):
         await timeout_client.clear_documents(timeout_seconds=30)
     assert limits == [7.0, 7.0, None, 30]
-
-    async with aiohttp.ClientSession() as external_session:
-        client = LightRAGClient(LightRAGClientConfig(), session=external_session)
-        await client.close()
-        assert not external_session.closed

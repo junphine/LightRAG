@@ -3,6 +3,7 @@ import inspect
 import json
 import logging
 import re
+import time
 import warnings
 
 import pipmaster as pm  # Pipmaster for dynamic library install
@@ -16,7 +17,6 @@ import numpy as np
 from botocore.config import Config as BotocoreConfig
 from tenacity import (
     retry,
-    stop_after_attempt,
     wait_exponential,
     retry_if_exception,
     retry_if_exception_type,
@@ -27,6 +27,11 @@ from typing import Any, Union
 
 from lightrag.exceptions import ContentPolicyViolationError
 from lightrag.embedding_usage import report_embedding_usage
+from lightrag.llm._rate_limit_retry import (
+    RateLimitAwareRetry,
+    complete_rate_limit_budget,
+    embedding_rate_limit_budget,
+)
 from lightrag.llm_roles import apply_llm_timeout
 from lightrag.utils import (
     embedding_timeout,
@@ -289,11 +294,43 @@ def _converse_usage_counts(usage: dict[str, Any]) -> dict[str, int]:
     return counts
 
 
+# Converse stopReason values that mean the answer was cut off by a token limit.
+# Shared by the streaming and non-streaming paths so both flag the same stops.
+_TRUNCATION_STOP_REASONS = frozenset({"max_tokens", "model_context_window_exceeded"})
+
+
 _RETRYABLE_BEDROCK_ERRORS = (
     BedrockRateLimitError,
     BedrockConnectionError,
     BedrockTimeoutError,
 )
+
+
+def _is_bedrock_rate_limit_error(exc: BaseException) -> bool:
+    """A throughput 429: retried on the shared 429 schedule.
+
+    Bedrock counts its quotas per minute (RPM / TPM) and sends no retry hint.
+    A throttle that names a per-day quota ("Too many tokens per day") does not
+    refill within the call's timeout, so it keeps the transient schedule.
+    """
+    return isinstance(exc, BedrockRateLimitError) and "per day" not in str(exc).lower()
+
+
+def _bedrock_retry(budget: Any) -> RateLimitAwareRetry:
+    """The decorators' schedule: a throughput 429 is waited out within
+    ``budget`` (the shared schedule in lightrag.llm._rate_limit_retry); every
+    other retryable error gets five attempts, 4, 4, 4 and 8 s apart."""
+    return RateLimitAwareRetry(
+        wait_exponential(multiplier=1, min=4, max=60),
+        budget,
+        is_rate_limit=_is_bedrock_rate_limit_error,
+        retry_after=lambda _exc: None,
+        transient_attempts=5,
+    )
+
+
+_COMPLETE_RETRY = _bedrock_retry(complete_rate_limit_budget)
+_EMBED_RETRY = _bedrock_retry(embedding_rate_limit_budget)
 
 
 def _embed_retry_unspent(exc: BaseException) -> bool:
@@ -312,8 +349,8 @@ def _embed_retry_unspent(exc: BaseException) -> bool:
 # the same rejection at full price. It is raised after a successful (billed)
 # response and must surface after one attempt.
 @retry(
-    stop=stop_after_attempt(5),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_COMPLETE_RETRY.stop,
+    wait=_COMPLETE_RETRY.wait,
     retry=(
         retry_if_exception_type(BedrockRateLimitError)
         | retry_if_exception_type(BedrockConnectionError)
@@ -437,9 +474,16 @@ async def bedrock_complete_if_cache(
         "max_completion_tokens",
     ]:
         kwargs.pop(k, None)
-    # Fix message history format
+    # Fix message history format. Converse accepts only user and assistant
+    # turns in ``messages``; a system turn in the history goes to ``system``,
+    # and a blank one is dropped (Converse rejects an empty text block).
     messages = []
+    history_system_texts: list[str] = []
     for history_message in history_messages:
+        if history_message.get("role") == "system":
+            if history_message["content"].strip():
+                history_system_texts.append(history_message["content"])
+            continue
         message = copy.copy(history_message)
         message["content"] = [{"text": message["content"]}]
         messages.append(message)
@@ -470,10 +514,14 @@ async def bedrock_complete_if_cache(
     args = {"modelId": model, "messages": messages}
 
     # Define system prompt
+    system_blocks: list[dict[str, Any]] = []
     if system_prompt:
-        args["system"] = [{"text": system_prompt}]
+        system_blocks.append({"text": system_prompt})
         if cache_system_prompt:
-            args["system"].append({"cachePoint": {"type": "default"}})
+            system_blocks.append({"cachePoint": {"type": "default"}})
+    system_blocks.extend({"text": text} for text in history_system_texts)
+    if system_blocks:
+        args["system"] = system_blocks
 
     # Map and set up inference parameters
     inference_params_map = {
@@ -559,6 +607,11 @@ async def bedrock_complete_if_cache(
                                         stop_reason, actions
                                     )
                                 guardrail_verified = True
+
+                    if stop_reason in _TRUNCATION_STOP_REASONS:
+                        # messageStop follows the last text delta. Signal length
+                        # to the Ollama-compatible routes without repeating text.
+                        yield TruncatedResponse("")
 
                     if stop_reason == "content_filtered":
                         raise _content_policy_violation(stop_reason)
@@ -667,7 +720,7 @@ async def bedrock_complete_if_cache(
             content = "".join(text_blocks) if text_blocks else None
 
             hit_context_limit = stop_reason == "model_context_window_exceeded"
-            truncated = stop_reason == "max_tokens" or hit_context_limit
+            truncated = stop_reason in _TRUNCATION_STOP_REASONS
 
             if not content or content.strip() == "":
                 # Already a failure before this change; what was missing is the
@@ -878,8 +931,8 @@ def bedrock_embedding_model_provider(model: str, base_model: str | None = None) 
     embedding_dim=1024, max_token_size=8192, model_name="amazon.titan-embed-text-v2:0"
 )
 @retry(
-    stop=stop_after_attempt(5),
-    wait=wait_exponential(multiplier=1, min=4, max=60),
+    stop=_EMBED_RETRY.stop,
+    wait=_EMBED_RETRY.wait,
     retry=retry_if_exception(_embed_retry_unspent),
     # Surface the last attempt's own exception rather than tenacity.RetryError.
     reraise=True,
@@ -991,9 +1044,22 @@ async def bedrock_embed(
                 # function's own policy: retrying the batch would resend the
                 # texts already embedded. The error that exhausts a request's
                 # retries is marked so that the batch is not retried as well.
-                request_retrying = bedrock_embed.func.retry.copy()
+                # The 429 budget is the batch's: each request gets what the
+                # earlier ones left of the embedding timeout (time spent is
+                # the wall clock, or the waits scheduled when not slept).
+                batch_start = time.monotonic()
+                waited = 0.0
                 embed_texts = []
                 for text in texts:
+                    spent = max(time.monotonic() - batch_start, waited)
+                    request_policy = _bedrock_retry(
+                        lambda state, spent=spent: (
+                            embedding_rate_limit_budget(state) - spent
+                        )
+                    )
+                    request_retrying = bedrock_embed.func.retry.copy(
+                        stop=request_policy.stop, wait=request_policy.wait
+                    )
                     try:
                         embedding = await request_retrying(
                             _titan_embed_one,
@@ -1006,6 +1072,8 @@ async def bedrock_embed(
                     except _RETRYABLE_BEDROCK_ERRORS as e:
                         e._bedrock_retries_spent = True
                         raise
+                    finally:
+                        waited += request_retrying.statistics.get("idle_for", 0.0)
                     embed_texts.append(embedding)
 
             elif model_provider == "cohere":

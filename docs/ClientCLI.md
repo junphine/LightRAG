@@ -12,7 +12,7 @@
   - `0` — Success.
   - `1` — Upstream API or connection error, or partial failure during multi-file `documents upload` (for multi-file uploads, every file's outcome—including `track_id`s of succeeded uploads and `error` messages of failed ones—is printed to `stdout` so callers know which files to retry).
   - `1` is also returned when the server answers HTTP 200 but refuses or only partly performs a deletion (`documents delete` / `documents clear`, see below), and when a `--wait` ends on a failure: `documents status --wait` when any tracked document failed, `pipeline --wait` when the pipeline reports a recovery fence (`recovery.required`).
-  - `2` — Local configuration or input validation error rejected before any request is sent (for multi-file uploads, all paths are validated locally before the first upload begins).
+  - `2` — Local configuration or input validation error rejected before any request is sent (for multi-file uploads, each path must be a regular file that can be opened for reading before the first upload begins).
   - `3` — A `--wait` gave up at `--wait-timeout`. The last state is still printed on `stdout`, so a caller can tell how far it got.
 
 ## Installation
@@ -68,6 +68,20 @@ lightrag documents failed --page-size 50
 lightrag documents types
 ```
 
+`lightrag query` accepts `--response-type` and `--user-prompt` to guide the
+generated answer (`response_type` and `user_prompt` on `LightRAGClient.query()`).
+To inspect raw retrieval results, use `lightrag retrieve`. It accepts
+`--max-entity-tokens` and `--max-relation-tokens` to limit the entity and relation
+parts of the retrieved context (`max_entity_tokens` and `max_relation_tokens` on
+`LightRAGClient.retrieve()`).
+
+Both commands accept repeatable `--hl-keyword` and `--ll-keyword` options
+(`hl_keywords` and `ll_keywords` on the Python methods). Each supplied
+keyword, response type, and user prompt must contain a non-whitespace
+character. The client sends these values verbatim, including surrounding
+whitespace, so a `query` call can reuse the answer cached for an identical
+REST request.
+
 ### Compact views and `--full`
 
 `status`, `pipeline`, `documents status` and `documents failed` print a compact view by default and the server's raw response with `--full`:
@@ -81,7 +95,7 @@ lightrag documents types
 
 ### Waiting with `--wait`
 
-`documents status --wait` and `pipeline --wait` poll every `--interval` seconds (default 5) and print a progress line per poll on `stderr`; `stdout` gets only the final state. `--wait-timeout` bounds the whole wait, a request still in flight at the deadline included (default: no limit); the global `--timeout` is the per-request HTTP timeout. When the wait times out, `stdout` gets the last state observed, or `null` if no poll answered in time. `--interval` and `--wait-timeout` without `--wait` are rejected with exit 2.
+`documents status --wait` and `pipeline --wait` poll every `--interval` seconds (default 5) and print a progress line per poll on `stderr`; `stdout` gets only the final state. `--wait-timeout` bounds the whole wait, a request still in flight at the deadline included (default: no limit); the global `--timeout` is the per-request HTTP timeout. When the wait times out, `stdout` gets the last state observed, or `null` if no poll answered in time. `--interval` and `--wait-timeout` require `--wait` and accept only finite positive seconds. Invalid use exits with code 2.
 
 - `documents status --wait` returns when the track has documents and none is `pending`, `parsing`, `analyzing` or `processing`. A track with no documents yet counts as unfinished, because an upload is enqueued in the background after the request returns.
 - `pipeline --wait` returns when it sees the pipeline idle (not `busy`, not `scanning`, not `destructive_busy`, no `pending_enqueues`) on two consecutive polls, so the short idle gap between an enqueue and the start of processing does not end it. The confirming poll comes 2 seconds after the first idle one (or after `--interval`, if shorter), so an idle pipeline answers in about 2 seconds. It returns at once with exit 1 when the server reports a recovery fence, which needs an operator.
@@ -131,6 +145,9 @@ asyncio.run(main())
 ## Configuration
 
 CLI flags override environment variables.
+
+The base URL can include a path prefix. Omit query and fragment delimiters
+(`?` and `#`), even when the component is empty.
 
 | CLI Flag | Environment Variable | Default | Description |
 |---|---|---|---|

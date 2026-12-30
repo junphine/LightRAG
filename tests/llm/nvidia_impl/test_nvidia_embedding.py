@@ -16,6 +16,7 @@ from openai import AsyncOpenAI
 from lightrag.embedding_usage import EmbeddingUsageMonitor
 from lightrag.llm import nvidia_openai
 from lightrag.llm.nvidia_openai import nvidia_openai_embed
+from lightrag.utils import TokenTracker
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
@@ -27,8 +28,15 @@ def _row(index, embedding):
     return row
 
 
+_BAD_INDICES = "invalid embedding indices for 2 texts"
+_ERROR = {"message": "No endpoints found", "code": 404}
+
+
 def _mock_sdk(monkeypatch, rows):
-    """Route ``AsyncOpenAI`` to a real client that answers with ``rows``."""
+    """Route ``AsyncOpenAI`` to a real client that answers with ``rows``.
+
+    ``rows=None`` answers with an error body and no ``data`` instead.
+    """
     requests = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -38,7 +46,7 @@ def _mock_sdk(monkeypatch, rows):
             json={
                 "object": "list",
                 "model": "nvidia/llama-3.2-nv-embedqa-1b-v1",
-                "data": rows,
+                **({"data": rows} if rows is not None else {"error": _ERROR}),
                 "usage": {"prompt_tokens": 7, "total_tokens": 9},
             },
         )
@@ -73,14 +81,23 @@ async def test_embedding_encoding_preserves_numeric_vectors(
         ],
     )
     texts = ["document 0", "document 1"]
+    tracker = TokenTracker()
 
     with EmbeddingUsageMonitor(limit=100).collecting() as reported:
-        result = await nvidia_openai_embed(texts, encode=encode)
+        result = await nvidia_openai_embed(texts, encode=encode, token_tracker=tracker)
 
     assert result.dtype == np.float32
     np.testing.assert_array_equal(result, expected)
     # The response's input-token usage reaches the token counter check.
     assert reported.prompt_tokens == 7
+    # The same usage reaches token_tracker; an embed call invents no
+    # completion tokens.
+    assert tracker.get_usage() == {
+        "prompt_tokens": 7,
+        "completion_tokens": 0,
+        "total_tokens": 9,
+        "call_count": 1,
+    }
     assert requests[0]["input"] == texts
     assert requests[0]["encoding_format"] == encode
     assert client.is_closed()
@@ -111,12 +128,18 @@ async def test_short_base64_vector_fails_dimension_validation(monkeypatch):
             [[10.0], [20.0]],
             id="unindexed",
         ),
-        pytest.param([_row(0, [10.0]), _row(0, [20.0])], None, id="duplicate"),
-        pytest.param([_row(1, [10.0]), _row(None, [20.0])], None, id="partial"),
+        pytest.param([_row(0, [10.0]), _row(0, [20.0])], _BAD_INDICES, id="duplicate"),
+        pytest.param([_row(1, [10.0]), _row(None, [20.0])], _BAD_INDICES, id="partial"),
         # Every input position is covered, but one twice: only the row count
         # tells this batch from a valid one.
         pytest.param(
-            [_row(0, [10.0]), _row(1, [20.0]), _row(1, [30.0])], None, id="extra-row"
+            [_row(0, [10.0]), _row(1, [20.0]), _row(1, [30.0])],
+            _BAD_INDICES,
+            id="extra-row",
+        ),
+        # A gateway's 200 with an error body and no ``data``: the error is named.
+        pytest.param(
+            None, "no embeddings for 2 texts: .*No endpoints found", id="no-data"
         ),
     ],
 )
@@ -124,8 +147,8 @@ async def test_embedding_rows_follow_input_indices(monkeypatch, rows, expected):
     client, _ = _mock_sdk(monkeypatch, rows)
     call = nvidia_openai_embed.func(["first", "second"])
 
-    if expected is None:
-        with pytest.raises(ValueError, match="invalid embedding indices for 2 texts"):
+    if isinstance(expected, str):
+        with pytest.raises(ValueError, match=expected):
             await call
     else:
         np.testing.assert_array_equal(await call, expected)

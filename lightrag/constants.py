@@ -147,11 +147,29 @@ MAX_R_SEPARATORS = 64
 # Per-entry length. A single huge separator is re-escaped and re-scanned at every
 # level, so it is expensive for the same reason a long list is.
 MAX_R_SEPARATOR_CHARS = 256
-# DEFAULT_SENTENCE_SPLIT_REGEX: pattern fed to langchain SemanticChunker.
-# Two alternates so the English branch keeps its ``\s+`` requirement
-# (avoiding ``0.95`` mid-token splits) while the Chinese branch matches
-# bare ``。？！`` (CJK has no inter-sentence whitespace).
-DEFAULT_SENTENCE_SPLIT_REGEX = r"(?<=[.?!])\s+|(?<=[。？！])"
+# DEFAULT_SENTENCE_SPLIT_REGEX: sentence split of the V (semantic vector) chunker.
+# The English branch keeps its ``\s+`` requirement (avoiding ``0.95``
+# mid-token splits) and also ends a sentence at the Arabic question mark
+# ``؟`` and the Urdu full stop ``۔``, while the Chinese branches match bare
+# ``。？！`` (CJK has no inter-sentence whitespace). One or two closing quotes
+# or brackets right after the terminator (``好。”`` / ``行こう。」`` /
+# ``好。”）``) belong to the sentence, so the split moves after them; a
+# lookbehind must be fixed-width, so a run of three or more is never split
+# apart and that sentence stays joined to the next one. A straight ``"`` is not in the set: it opens quotes
+# as often as it closes them. The English branch moves its split past one or
+# two closing marks the same way (``"Stop." Then`` / ``(See above.) Then``);
+# there the straight quotes are closing marks too, since the whitespace the
+# split needs must follow them.
+_SENTENCE_CLOSERS = "」』）》】”’)"
+_LATIN_SENTENCE_CLOSERS = "\"'”’)\\]"
+DEFAULT_SENTENCE_SPLIT_REGEX = (
+    r"(?<=[.?!؟۔])\s+"
+    rf"|(?<=[.?!؟۔][{_LATIN_SENTENCE_CLOSERS}])\s+"
+    rf"|(?<=[.?!؟۔][{_LATIN_SENTENCE_CLOSERS}]{{2}})\s+"
+    rf"|(?<=[。？！])(?![{_SENTENCE_CLOSERS}])"
+    rf"|(?<=[。？！][{_SENTENCE_CLOSERS}])(?![{_SENTENCE_CLOSERS}])"
+    rf"|(?<=[。？！][{_SENTENCE_CLOSERS}]{{2}})(?![{_SENTENCE_CLOSERS}])"
+)
 
 # DEFAULT_CHUNK_P_SIZE: paragraph-semantic chunker target size when
 # CHUNK_P_SIZE env is unset.  Deliberately larger than the global
@@ -176,12 +194,15 @@ MIN_CHUNK_TOKEN_SIZE = 64
 # blocks for reference headings; a positive value restricts detection to the
 # last N content blocks as a safety window.
 # DEFAULT_P_REFERENCES_HEADINGS: heading prefixes that mark a reference
-# section — English words matched case-insensitively at a word boundary,
-# the Chinese "参考文献" matched as a plain prefix.  Both are tunable via env
-# (CHUNK_P_REFERENCES_TAIL_N / CHUNK_P_REFERENCES_HEADINGS, the latter
-# pipe-separated) read live by the chunker at run time.
+# section, matched after any leading numbering label ("7.", "第七章").  The
+# rules are in paragraph_semantic._is_reference_heading: English words match
+# case-insensitively at a word boundary; the CJK "参考文献" / "참고문헌" match
+# ignoring spaces (titles are often letter-spaced: "참 고 문 헌") and may only
+# be followed by punctuation or a list word ("参考文献列表"), so a section
+# about references ("参考文献格式") is kept.  Both are tunable via env (CHUNK_P_REFERENCES_TAIL_N / CHUNK_P_REFERENCES_HEADINGS, the
+# latter pipe-separated) read live by the chunker at run time.
 DEFAULT_P_REFERENCES_TAIL_N = 0
-DEFAULT_P_REFERENCES_HEADINGS = ("References", "Bibliography", "参考文献")
+DEFAULT_P_REFERENCES_HEADINGS = ("References", "Bibliography", "参考文献", "참고문헌")
 
 # Decompression budget for the native DOCX engine. A .docx is a ZIP, so the
 # bytes it costs to parse are its UNCOMPRESSED size, which no other control on
@@ -230,6 +251,11 @@ DEFAULT_DOCX_MAX_ENTRIES = 10_000
 # env knob: real documents stay orders of magnitude below it.
 # See lightrag/parser/docx/zip_budget.py::DocxTableExpansionBudget.
 DOCX_MAX_TABLE_EXPANSION_CHARS = 16 * 1024 * 1024
+
+# PPTX chart title text emitted again for each further shape that displays the
+# same chart part (a few bytes of graphicFrame XML each), per presentation.
+# Not an env knob, for the same reason as the DOCX limit above.
+PPTX_MAX_REPEATED_CHART_TITLE_CHARS = 16 * 1024 * 1024
 
 # Limits for the legacy PDF extractor (pypdf). pypdf caps every object it reads
 # but not the document, and repeats work for each page and each form XObject

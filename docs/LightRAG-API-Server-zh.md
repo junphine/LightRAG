@@ -145,7 +145,7 @@ LightRAG 支持以下 embedding 后端：
 
 ```
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -179,7 +179,7 @@ EMBEDDING_DIM=1024
 
 ```
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your_api_key
 
@@ -247,7 +247,7 @@ curl -L -o tokenizers/hf/mixedbread-ai/mxbai-embed-large-v1/tokenizer.json \
 
 向量在文档提交时才嵌入，而不是在抽取过程中：一次提交会一起嵌入该文档的 chunk、实体和关系，以及此时其他并行处理中的文档（`MAX_PARALLEL_INSERT`）已合并的内容。提交遇到服务商限流时，LightRAG 会保留已成功的批次并等待：
 
-- `openai`、`azure_openai`、`jina`、`zhipu` 和 `gemini` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并遵循 `Retry-After`（`gemini` 为 `RetryInfo` 的延迟）。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
+- `openai`、`azure_openai`、`jina`、`zhipu`、`gemini`、`voyageai`、`bedrock` 和 `ollama` binding 对每个被限流（429）的请求最多等待 `EMBEDDING_TIMEOUT` 秒，并在服务商提供时遵循 `Retry-After`（`gemini` 为 `RetryInfo` 的延迟；`bedrock` 和 `ollama` 不提供，按 4、8、16、32 秒、之后每次 60 秒退避）。若 `Retry-After` 要求的等待超过该请求剩余的时间，请求会立即失败；
 - 若提交仍被限流，流水线会在 15 秒、30 秒、60 秒后各重新提交一次，每次只嵌入尚缺的部分。
 
 因此一次提交有一个时间窗口 **W** 来完成嵌入：
@@ -613,6 +613,10 @@ server {
    - `MAX_DOCUMENT_TEXT_BYTES`（默认 5 MiB，`0` 关闭）按 UTF-8 字节数限制单篇文档解析后的文本。文档以整篇为单位处理，因此它限制了单篇文档能占用的内存。`/documents/text` 和 `/documents/texts` 对超限文本返回 **413**；其他路径（上传、扫描、`ainsert`）会在分块前把文档标记为 `FAILED`，错误信息中写明实际大小。它限制的是文本而非文件大小：图片很多的大 PDF 解析出的文本往往很少。
    - `MAX_PENDING_DOCUMENTS` 限制可同时处于活跃状态（`PENDING`/`PARSING`/`ANALYZING`/`PROCESSING`）或被在飞请求预留的文档数。超容量时返回 **429**,带 `Retry-After` 头,detail 里给出当前数量、本次请求数量与容量——且**在 body 传输之前**就拒绝。`/documents/scan` 与人工重试按设计突破该上限;它们产生的文档会让普通上传排队等待。
 
+7. **代理后的客户端 IP**：uvicorn（包括 `lightrag-gunicorn` 的 worker）只在请求来自 `FORWARDED_ALLOW_IPS` 中的地址时才从 `X-Forwarded-For` 读取客户端 IP（默认 `127.0.0.1,::1`），因此 Nginx 与 LightRAG 直接运行在同一主机上时，上面的配置可直接使用。代理运行在其他主机上，或 LightRAG 运行在容器中时，请在 `.env` 中将 `FORWARDED_ALLOW_IPS` 设置为 LightRAG 看到的代理地址。该值是以逗号分隔的地址和 CIDR 网段列表；它会替换默认值，如仍需信任 `127.0.0.1,::1`，请一并写上；不是合法地址或网段的条目会被静默忽略，不会报错。否则所有请求都会显示为来自代理，而按客户端 IP 和用户名统计失败次数的 `/login` 限流器会让所有客户端共用同一个用户名桶。
+   - 端口可以绕过代理直接访问时，切勿设置为 `*`：此时 uvicorn 会采用 `X-Forwarded-For` 最左侧的条目，而该条目由客户端填写，任何客户端都能自选 IP。
+   - `docker-compose.yml` 将端口发布在 `${HOST:-0.0.0.0}` 上。由同一台机器上的代理转发到容器时，请在 `.env` 中设置 `HOST=127.0.0.1`，使端口只能经由代理访问；容器内部仍监听 `0.0.0.0`。此时代理的连接在容器看来来自 compose 网络的网关，而不是 `127.0.0.1`，因此还需将 `FORWARDED_ALLOW_IPS` 设置为该网络的子网，可通过 `docker network inspect <project>_default` 查看。
+
 ### 离线部署
 
 官方的 LightRAG Docker 镜像完全兼容离线或隔离网络环境。如需搭建自己的离线部署环境，请参考 [离线部署指南](./OfflineDeployment.md)。
@@ -747,6 +751,29 @@ Open WebUI 使用 LLM 来执行会话标题和会话关键词生成任务。因�
 /[使用mermaid格式画图] 请画出 Scrooge 的人物关系图谱
 /mix[使用mermaid格式画图] 请画出 Scrooge 的人物关系图谱
 ```
+
+## OpenAI 兼容聊天 API
+
+服务器还在 `/v1` 下提供 OpenAI 兼容接口，供使用 OpenAI Chat Completions 协议而不是 Ollama 协议的客户端访问：
+
+- `GET /v1/models` 列出模拟的 LightRAG 模型（默认 `lightrag:latest`）。
+- `POST /v1/chat/completions` 将最后一条用户消息交给 LightRAG 处理，返回 `chat.completion` 对象；当 `stream: true` 时返回服务器发送事件（`chat.completion.chunk` 增量，最后以 `data: [DONE]` 结束）。`stream_options.include_usage` 会在末尾添加一个带估算 token 用量的 usage 块（prompt 计数只包含发送的消息，不包含检索到的上下文）。
+
+查询模式沿用 Ollama 端点的消息前缀，也可以通过可选的 `mode` 字段指定（例如通过 OpenAI SDK 的 `extra_body`）。system 和 developer 消息在 RAG 模式下成为查询的 `user_prompt`，在 `/bypass` 模式下成为底层 LLM 的 `system_prompt`。与 Ollama 端点相同，Open WebUI 生成会话标题和标签的请求会直接交给 LLM，不做检索。消息的 `content` 可以是字符串或 `text` 内容块列表；图片内容块会返回 400。
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:9621/v1", api_key="<LIGHTRAG_API_KEY or anything>")
+r = client.chat.completions.create(
+    model="lightrag:latest",
+    messages=[{"role": "user", "content": "What are the top themes?"}],
+    extra_body={"mode": "hybrid"},
+)
+print(r.choices[0].message.content)
+```
+
+与 Ollama 端点相同，`/v1` 端点接受 `Authorization: Bearer <key>` 或 `X-API-Key` 形式的 API 密钥。与 `/api/*` 不同，`/v1/*` 不在默认 `WHITELIST_PATHS` 中，因此遵循服务器正常的认证设置（包括账户 JWT bearer token）。服务器既未设置 API 密钥也未设置 `AUTH_ACCOUNTS` 时，任何 bearer 值都会被接受，SDK 的占位密钥即可使用。设置了 `AUTH_ACCOUNTS` 时，请为 OpenAI 客户端配置 `LIGHTRAG_API_KEY`：作为密钥使用的登录 JWT 过期后会失效。
 
 ## API 密钥和认证
 
@@ -988,7 +1015,7 @@ VLM_LLM_MODEL=gpt-6.1-terra
 ```bash
 VLM_PROCESS_ENABLE=true
 VLM_LLM_BINDING=openai
-VLM_LLM_MODEL=gpt-4o
+VLM_LLM_MODEL=gpt-6-luna
 VLM_LLM_BINDING_HOST=https://api.openai.com/v1
 VLM_LLM_BINDING_API_KEY=your_vlm_api_key
 VLM_MAX_IMAGE_BYTES=5242880
@@ -1262,6 +1289,105 @@ RERANK_BY_DEFAULT=False
 - 此参数仅用于配合 `include_references=true` 参数工作. 如果没有包含引用参数，`include_chunk_content=true` 设置是不会生效的.
 - **破坏性变化**: 之前版本返回的 `content` 是一个链接在一起的字符串。现在返回的是一个字符串数组，每个字符串代表一个分块的内容。这是为了保留分块边界，避免在合并时丢失信息。如果需要将所有分块合并为一个字符串，可使用 `"\n\n".join(content)` 等方法。
 
+### 检索阶段诊断
+
+`POST /query/data` 接受可选参数 `include_retrieval_diagnostics`（默认 `false`）。设为 `true` 时，`metadata.retrieval_diagnostics` 会列出同一次查询在各检索阶段保留下来的 chunk ID，用于定位所需 chunk 在哪一步丢失。该参数不增加检索和 LLM 调用，也不改变查询结果。
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "include_retrieval_diagnostics": true
+}
+```
+
+```json
+{
+  "metadata": {
+    "retrieval_diagnostics": {
+      "retrieved": [{"chunk_id": "chunk-1", "source": "C", "order": 1}],
+      "stages": {
+        "merged": ["chunk-1", "chunk-2", "chunk-3"],
+        "after_rerank_top_n": ["chunk-1", "chunk-2"],
+        "after_rerank": ["chunk-1", "chunk-2"],
+        "after_top_k": ["chunk-1", "chunk-2"],
+        "after_token_truncation": ["chunk-1"],
+        "final_context": ["chunk-1"]
+      }
+    }
+  }
+}
+```
+
+**说明**:
+- `retrieved` 是合并前由向量检索（`C`）、实体查找（`E`）或关系查找（`R`）得到的 chunk，附带来源标记和顺序。chunk 以 ID 为键，被多个来源找到的 chunk 保留最后写入的来源和顺序（`C`，然后 `E`，然后 `R`）。
+- `stages` 中缺少某个阶段表示该阶段没有执行，空列表表示该阶段执行了但没有保留任何 chunk。
+- 检索已执行但没有可用证据时，原有的 `failure` 响应会包含 `metadata.retrieval_diagnostics`。检索无命中时，`retrieved` 为 `[]`，`stages` 为 `{}`。如果 `after_rerank_top_n` 有 ID 但 `after_rerank` 为空，说明所有 chunk 都被分数阈值过滤了。`final_context` 为空表示没有 chunk 进入提示词。如果更早的某个阶段已经为空（例如 `after_rerank`），chunk 是在那个阶段被去掉的。如果其他阶段都仍有 ID，或者 `final_context` 是唯一的阶段，原因是 token 预算：渲染后的提示词放不下剩余的 chunk，或者提示词模板、查询和图谱上下文本身就已用完 `max_total_tokens`。
+- 查询在检索前结束时（例如未能提取关键词而提前返回），响应中没有 `retrieval_diagnostics`。
+- `after_rerank_top_n` 只在运行了重排序器且采用了它的排序时记录。重排序器以 `top_n=chunk_top_k` 调用，即使它返回更多结果也会被截断到这个数量，所以 `chunk_top_k` 的截断发生在这一阶段。`after_rerank` 是经过 `min_rerank_score` 过滤之后的列表，没有运行重排序器时与合并结果相同。
+- 有重排序器时：出现在 `merged` 而不在 `after_rerank_top_n` 的 chunk 被 `chunk_top_k` 截掉；出现在 `after_rerank_top_n` 而不在 `after_rerank` 的 chunk 被 `min_rerank_score` 过滤掉。
+- 没有重排序器时：出现在 `after_rerank` 而不在 `after_top_k` 的 chunk 被 `chunk_top_k` 截掉。
+- 只有 `/query/data` 会返回诊断信息。`/query` 和 `/query/stream` 接受该字段，但不返回。
+- 在 `naive` 模式以及 `mix` 的向量部分，向量检索本身最多返回 `chunk_top_k` 个 chunk，排在该上限之外的 chunk 不会出现在任何阶段中。
+
+### 按文档限定查询
+
+`/query`、`/query/stream` 和 `/query/data` 接受可选的 `doc_ids` 列表（最多 1000 个 id），适用于除 `bypass` 之外的所有模式。回答中的每个 chunk 和每条引用都来自这些文档。
+
+- 在 `"mode": "naive"` 下，向量检索只读取这些文档的 chunk，并返回所选文档自身最相近的 `chunk_top_k` 个 chunk。
+- 在 `local`、`global`、`hybrid` 或 `mix` 下，查询从所选文档的 chunk 出发，只展示这些 chunk 提到的实体和关系，且每个实体和关系只带所选文档的 chunk 和文件路径。实体和关系的**描述不会被过滤**：每条描述都是对提到该对象的所有文档的汇总。
+- 在 `chunk_kg_refs` 正向索引出现之前建立索引的文档，在运行 [`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md) 之前不会在图谱模式中贡献任何实体或关系；查询遇到这类 chunk 时，服务器会记录一条警告。
+
+```json
+{
+  "query": "your question",
+  "mode": "mix",
+  "doc_ids": ["doc-1f2e...", "doc-9a0b..."]
+}
+```
+
+以下情况会在任何检索之前以 **400** 拒绝请求：`doc_ids` 为空；模式为 `bypass`；某个 id 不对应任何文档，或对应的文档状态不是 `processed`；或所配置的 chunk 向量存储无法按文档或按该选择过滤（见[存储表](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)：在支持 `doc_ids` 之前创建的 MongoDB 索引，在运行 `lightrag-migrate-mongo-doc-filter` 或由 `/documents/clear` 重建之前；或 OpenSearch 索引无法过滤的选择）。`/query/data` 以通常的 `failure` 响应返回原因；`/query` 和 `/query/stream` 在 `detail` 中返回原因，但 `include_progress=true` 的流已经开始，会以一行 `{"error": ...}` 报告原因。
+
+`doc_ids` 用于缩小相关范围，不是访问控制。省略它即检索全部文档。各存储的支持情况和细节见 [Restricting a query to documents](ProgramingWithCore.md#restricting-a-query-to-documents-doc_ids)。
+
+### 查看文档对图谱的贡献
+
+`GET /graph/document?doc_id=<id>` 按名称列出某个文档贡献的实体和关系，并说明删除该文档时其中哪些会被删除。该接口只读。
+
+```bash
+curl -H "X-API-Key: <key>" "http://localhost:9621/graph/document?doc_id=doc-1f2e..."
+```
+
+```json
+{
+  "doc_id": "doc-1f2e...",
+  "file_path": "a.md",
+  "status": "processed",
+  "anchors_found": true,
+  "exclusive_entities": ["Bar"],
+  "shared_entities": ["Foo"],
+  "exclusive_relations": [["Bar", "Foo"]],
+  "shared_relations": [],
+  "removed_with_endpoint_relations": [["Bar", "Qux"]],
+  "missing_entities": [],
+  "missing_relations": []
+}
+```
+
+**说明**：
+- 文档 `full_entities` / `full_relations` 行中的每个实体和关系（包括关系的端点）恰好属于以下三组之一：
+  - `exclusive_*`：删除该文档时会被删除。
+  - `shared_*`：删除该文档时会被保留。
+  - `missing_*`：文档抽取时记录了该名称，但它已不在图谱中，例如合并或重命名之后。
+- 对象的来源按文档删除使用的规则判定：`entity_chunks` / `relation_chunks` 行中列有 chunk 时以该行为准，否则取对象的 `source_id`。
+- `removed_with_endpoint_relations` 列出文档记录中没有、但删除该文档时同样会被删除的关系（例如手工创建的关系），因为它们连接着 `exclusive_entities` 中的实体。每个关系对按名称排序。
+- 文档没有 chunk 列表时，`exclusive_*`、`shared_*` 和 `removed_with_endpoint_relations` 为 `null`。文档没有 `full_entities` / `full_relations` 行时（尚未处理，或插入时未构建知识图谱），`anchors_found` 为 `false`。
+- 响应不会截断。当这些行列出的实体和关系合计超过 100,000 个时，请求在读取图谱之前即以 **413** 拒绝；`detail` 中给出 `entity_count`、`relation_count` 和 `limit`。`removed_with_endpoint_relations` 中的关系也计入同一上限（计入 `relation_count`），在读出后检查。
+- 结果是某一时刻的快照：读取不会与正在运行的管道加锁互斥，正在处理或删除的文档随后可能发生变化。
+- 如果关联的关系仍引用该文档之外实际存在的 chunk，删除时会保留该实体，并将其列入 `shared_entities`。占位来源不能保住端点。文档记录的关系只要失去任一端点，就会列入 `exclusive_relations`。
+- 与删除的已知差异：预览不考虑进行中的自定义 chunk 补丁暂存的 chunk，而删除会一并删除它们。
+- 未知的 `doc_id` 返回 **404**。在 Python 中使用 `await rag.aget_document_graph(doc_id)`：未知文档返回 `None`，超出上限时抛出 `DocumentGraphTooLargeError`。
+
 ### .env 文件示例
 
 下面示例适合作为已有部署的调优参考。首次运行建议优先阅读[渐进式配置示例](#渐进式配置示例)，而不是直接手动复制完整 `env.example`。
@@ -1290,15 +1416,15 @@ TIMEOUT=150
 MAX_ASYNC_LLM=4
 
 LLM_BINDING=openai
-LLM_MODEL=gpt-4o-mini
+LLM_MODEL=gpt-6-luna
 LLM_BINDING_HOST=https://api.openai.com/v1
 LLM_BINDING_API_KEY=your-api-key
-KEYWORD_LLM_MODEL=gpt-4o-mini
-QUERY_LLM_MODEL=gpt-4o
+KEYWORD_LLM_MODEL=gpt-6-luna
+QUERY_LLM_MODEL=gpt-6-sol
 
 ### Optional VLM configuration for documents using i/t/e process options
 VLM_PROCESS_ENABLE=false
-# VLM_LLM_MODEL=gpt-4o
+# VLM_LLM_MODEL=gpt-6-luna
 # VLM_MAX_IMAGE_BYTES=5242880
 # SURROUNDING_LEADING_MAX_TOKENS=2000
 # SURROUNDING_TRAILING_MAX_TOKENS=2000
@@ -1355,7 +1481,7 @@ LIGHTRAG_PARSER=*:native-teP,*:legacy-R
 ```bash
 LIGHTRAG_PARSER=*:native-iteP,*:mineru-iteP,*:legacy-R
 VLM_PROCESS_ENABLE=true
-VLM_LLM_MODEL=gpt-4o
+VLM_LLM_MODEL=gpt-6-luna
 MINERU_API_MODE=official
 MINERU_API_TOKEN=your_mineru_api_token
 MINERU_OFFICIAL_ENDPOINT=https://mineru.net
@@ -1430,6 +1556,8 @@ notes.[-R].md
 - ReDoc：http://localhost:9621/redoc
 
 设置 `ENABLE_API_DOCS=false` 可完全关闭交互式接口文档——`/docs`、`/redoc`、`/openapi.json` 及内置 Swagger UI 静态资源全部返回 404（建议加固的生产部署使用）。`/health` 以 `api_docs_available` 字段报告该状态，WebUI 会据此隐藏 API 文档入口。
+
+设置 `ENABLE_METRICS=true` 后，服务器会在 `GET /metrics` 以 Prometheus 文本格式暴露全局指标（各状态文档数、流水线状态、LLM / 嵌入 / 重排队列统计）。详见 [PrometheusMetrics.md](PrometheusMetrics.md)。
 
 您可以使用提供的 curl 命令或通过 Swagger UI 界面测试 API 端点。确保：
 

@@ -127,21 +127,71 @@ async def test_get_nodes_edges_batch_lists_a_repeated_id_once():
 
     No existing test drives ``get_nodes_edges_batch`` on Neo4j.
     """
+    # The whole batch is one record: per seed, [queried id, node id,
+    # [neighbour, start node] pairs]. An isolated node has no pairs.
     storage, calls = _make_storage(
         [
             {
-                "queried_id": "A",
-                "node_entity_id": "A",
-                "connected_entity_id": "B",
-                "start_entity_id": "B",
+                "rows": [
+                    ["A", "A", [["B", "B"], ["C", "A"]]],
+                    ["Lonely", "Lonely", []],
+                ]
             }
         ]
     )
 
-    edges = await storage.get_nodes_edges_batch(["A", "ghost", "A"])
+    edges = await storage.get_nodes_edges_batch(["A", "Lonely", "ghost", "A"])
 
-    assert edges == {"A": [("B", "A")], "ghost": []}
-    assert calls[0][1] == {"node_ids": ["A", "ghost"]}
+    # Stored direction kept; [] for the isolated and the missing node.
+    assert edges == {"A": [("B", "A"), ("A", "C")], "Lonely": [], "ghost": []}
+    query, params = calls[0]
+    assert params == {"node_ids": ["A", "Lonely", "ghost"]}
+    assert "RETURN collect([id, n.entity_id, incident]) AS rows" in query
+
+
+@pytest.mark.asyncio
+async def test_get_nodes_batch_reads_one_record():
+    """Neither the workspace label nor a missing id reaches the result."""
+    storage, calls = _make_storage(
+        [
+            {
+                "rows": [
+                    ["A", {"entity_id": "A", "labels": ["test", "concept"]}],
+                    ["B", {"entity_id": "B", "description": "b"}],
+                ]
+            }
+        ]
+    )
+
+    nodes = await storage.get_nodes_batch(["A", "B", "ghost"])
+
+    assert nodes == {
+        "A": {"entity_id": "A", "labels": ["concept"]},
+        "B": {"entity_id": "B", "description": "b"},
+    }
+    query, params = calls[0]
+    assert params == {"node_ids": ["A", "B", "ghost"]}
+    assert "RETURN collect([n.entity_id, properties(n)]) AS rows" in query
+
+
+@pytest.mark.asyncio
+async def test_node_degrees_batch_reads_one_record_and_zero_fills():
+    storage, calls = _make_storage([{"rows": [["A", 3], ["B", 0]]}])
+
+    degrees = await storage.node_degrees_batch(["A", "B", "ghost"])
+
+    assert degrees == {"A": 3, "B": 0, "ghost": 0}
+    assert "RETURN collect([n.entity_id, count { (n)--() }]) AS rows" in calls[0][0]
+
+
+@pytest.mark.asyncio
+async def test_has_nodes_batch_reads_one_record():
+    storage, calls = _make_storage([{"ids": ["A"]}])
+
+    assert await storage.has_nodes_batch(["A", "ghost"]) == {"A"}
+    query, params = calls[0]
+    assert params == {"ids": ["A", "ghost"]}
+    assert "RETURN collect(n.entity_id) AS ids" in query
 
 
 @pytest.mark.asyncio
@@ -170,8 +220,8 @@ async def test_get_edges_batch_skips_query_for_empty_input():
 
 @pytest.mark.asyncio
 async def test_get_edges_batch_omits_missing_edges():
-    """A failed MATCH emits no row for the missing pair."""
-    storage, calls = _make_storage([])
+    """A failed MATCH leaves the pair out of the collected rows."""
+    storage, calls = _make_storage([{"rows": []}])
 
     assert await storage.get_edges_batch([{"src": "A", "tgt": "B"}]) == {}
 
@@ -181,18 +231,38 @@ async def test_get_edges_batch_omits_missing_edges():
 
 
 @pytest.mark.asyncio
-async def test_get_edges_batch_returns_existing_edge_with_defaults():
+async def test_get_edges_batch_returns_existing_edges_with_defaults():
+    """The whole batch arrives as one record, one row per (src, tgt) pair."""
     stored_properties = {"weight": 2.0, "description": "A to B"}
-    storage, _ = _make_storage(
-        [{"src_id": "A", "tgt_id": "B", "edges": [stored_properties]}]
+    storage, calls = _make_storage(
+        [
+            {
+                "rows": [
+                    ["A", "B", [stored_properties]],
+                    ["C", "D", [{"description": "C to D", "keywords": "k"}]],
+                ]
+            }
+        ]
     )
 
-    assert await storage.get_edges_batch([{"src": "A", "tgt": "B"}]) == {
+    assert await storage.get_edges_batch(
+        [{"src": "A", "tgt": "B"}, {"src": "C", "tgt": "D"}]
+    ) == {
         ("A", "B"): {
             "weight": 2.0,
             "source_id": None,
             "description": "A to B",
             "keywords": None,
-        }
+        },
+        ("C", "D"): {
+            "weight": 1.0,
+            "source_id": None,
+            "description": "C to D",
+            "keywords": "k",
+        },
     }
     assert stored_properties == {"weight": 2.0, "description": "A to B"}
+
+    query, _ = calls[0]
+    assert "collect(properties(r)) AS edges" in query
+    assert "RETURN collect([src_id, tgt_id, edges]) AS rows" in query

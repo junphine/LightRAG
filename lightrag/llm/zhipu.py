@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 import warnings
+from collections.abc import Mapping
 from ..utils import verbose_debug
 
 if sys.version_info < (3, 9):
@@ -45,6 +46,9 @@ from lightrag.utils import (
 
 import numpy as np
 from typing import Any, Union, List, Optional, Dict
+
+# The most cost/performance balance model in glm-4 series
+ZHIPU_DEFAULT_MODEL = "glm-4-flashx"
 
 
 class InvalidResponseError(Exception):
@@ -216,7 +220,7 @@ _EMBED_RETRY = RateLimitAwareRetry(
 )
 async def zhipu_complete_if_cache(
     prompt: Union[str, List[Dict[str, str]]],
-    model: str = "glm-4-flashx",  # The most cost/performance balance model in glm-4 series
+    model: str = ZHIPU_DEFAULT_MODEL,
     api_key: Optional[str] = None,
     system_prompt: Optional[str] = None,
     history_messages: List[Dict[str, str]] = [],
@@ -233,8 +237,9 @@ async def zhipu_complete_if_cache(
     - `thinking`: forwarded to the Zhipu API as-is. To enable thinking output,
       pass a config such as `{"type": "enabled"}`.
     - `enable_cot`: LightRAG-only formatting switch. When True and the API
-      returns `reasoning_content`, it is preserved in the final string as
-      `<think>...</think>`.
+      returns `reasoning_content` alongside non-empty `content`, it is
+      prepended to the final string as `<think>...</think>`. A reasoning-only
+      response with empty `content` is still rejected as empty.
     - `response_format`: forwarded as Zhipu's OpenAI-compatible structured
       output parameter when supplied by callers.
     - `token_tracker`: optional token usage tracker, including any reported
@@ -413,44 +418,67 @@ async def zhipu_complete_if_cache(
         logger.warning(error_message)
         raise TransientZhipuResponseError(error_message)
 
-    if enable_cot and reasoning_content.strip():
-        if content:
-            content = f"<think>{reasoning_content}</think>{content}"
-        else:
-            content = f"<think>{reasoning_content}</think>"
-
     if not content.strip():
         # An empty completion silently loses the chunk's knowledge: the caller
         # would index no entities, cache "", and still report the document
-        # PROCESSED. The finish reason picks the type, and the type picks the
-        # retry policy: token-limit exhaustion is deterministic for a given
-        # prompt and output budget, so it fails once instead of re-buying the
-        # same full-budget generation.
+        # PROCESSED. Validate before prepending <think> so enable_cot=True
+        # cannot turn a reasoning-only completion into a non-empty response.
+        # The finish reason picks the type, and the type picks the retry
+        # policy: token-limit exhaustion is deterministic for a given prompt
+        # and output budget, so it fails once instead of re-buying the same
+        # full-budget generation.
+        reasoning_len = len(reasoning_content.strip())
         diagnostics = format_response_diagnostics(
             finish_reason=finish_reason,
             content_len=len(content),
-            reasoning_content_len=len(reasoning_content.strip()),
+            reasoning_content_len=reasoning_len,
         )
         if finish_reason == "length":
             hint = empty_length_truncated_hint(
                 "consider raising max_tokens or disabling thinking mode",
-                reasoning_consumed_budget=bool(reasoning_content.strip()),
+                reasoning_consumed_budget=bool(reasoning_len),
             )
             error_message = (
                 f"Received empty content from Zhipu API ({diagnostics}): {hint}"
             )
             logger.error(error_message)
             raise EmptyTruncatedResponseError(error_message)
-        error_message = (
-            "Received empty content from Zhipu API "
-            f"({diagnostics}): model produced no output"
-        )
+        if reasoning_len:
+            hint = (
+                "model returned reasoning-only output; "
+                "consider disabling thinking mode for this role"
+            )
+        else:
+            hint = "model produced no output"
+        error_message = f"Received empty content from Zhipu API ({diagnostics}): {hint}"
         logger.error(error_message)
         raise InvalidResponseError(error_message)
+
+    if enable_cot and reasoning_content.strip():
+        content = f"<think>{reasoning_content}</think>{content}"
 
     if finish_reason == "length":
         return TruncatedResponse(content)
     return content
+
+
+def _clean_model_name(value: object) -> str | None:
+    if isinstance(value, str):
+        value = value.strip()
+        return value or None
+    return None
+
+
+def _resolve_zhipu_model(kwargs: dict[str, Any]) -> str:
+    explicit = _clean_model_name(kwargs.pop("model", None))
+    if explicit:
+        return explicit
+    global_config = getattr(kwargs.get("hashing_kv"), "global_config", None)
+    if isinstance(global_config, Mapping):
+        configured = _clean_model_name(global_config.get("llm_model_name"))
+        if configured:
+            return configured
+    return ZHIPU_DEFAULT_MODEL
 
 
 async def zhipu_complete(
@@ -463,6 +491,12 @@ async def zhipu_complete(
     **kwargs,
 ):
     """Zhipu completion wrapper with LightRAG structured-output shims.
+
+    Model selection: an explicit non-blank ``model`` kwarg wins, then
+    ``hashing_kv.global_config["llm_model_name"]``, then
+    ``ZHIPU_DEFAULT_MODEL``. Under ``LightRAG`` the second always exists, so
+    set ``llm_model_name`` to a Zhipu model ID: its default ``"gpt-4o-mini"``
+    is sent to Zhipu as is and rejected there.
 
     Structured output note:
     - This adapter accepts OpenAI-style ``response_format`` and forwards it to
@@ -500,8 +534,10 @@ async def zhipu_complete(
             kwargs["response_format"] = {"type": "json_object"}
             enable_cot = False
 
+    model = _resolve_zhipu_model(kwargs)
     return await zhipu_complete_if_cache(
         prompt=prompt,
+        model=model,
         system_prompt=system_prompt,
         history_messages=history_messages,
         enable_cot=enable_cot,

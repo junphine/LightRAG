@@ -132,7 +132,7 @@ Compact `chunker` shape:
     "buffer_size": 1,
     // env/SDK only (CHUNK_V_SENTENCE_SPLIT_REGEX); the REST chunking.params
     // object rejects this key with 422 — see GHSA-32jh-39m7-8x84 (ReDoS)
-    "sentence_split_regex": "(?<=[.?!])\\s+|(?<=[。？！])"
+    "sentence_split_regex": "(?<=[.?!؟۔])\\s+|(?<=[.?!؟۔][\"'”’)\\]])\\s+|(?<=[.?!؟۔][\"'”’)\\]]{2})\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"
   },
   "paragraph_semantic": {
     "chunk_token_size": 2000,
@@ -261,11 +261,12 @@ class QueryParam:
     """If True, enables streaming output for real-time responses."""
 
     top_k: int = int(os.getenv("TOP_K", "60"))
-    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode."""
+    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode.
+    Must be at least 1; a query with a smaller value raises ``QueryTopKError`` (a ``ValueError``)."""
 
     chunk_top_k: int = int(os.getenv("CHUNK_TOP_K", "20"))
     """Number of text chunks to retrieve initially from vector search and keep after reranking.
-    If None, defaults to top_k value.
+    If None, defaults to top_k value. Otherwise must be at least 1, like ``top_k``.
     """
 
     max_entity_tokens: int = int(os.getenv("MAX_ENTITY_TOKENS", "6000"))
@@ -296,6 +297,9 @@ class QueryParam:
     """Enable reranking for retrieved text chunks. If True but no rerank model is configured, a warning will be issued.
     Default is True to enable reranking when rerank model is available.
     """
+
+    doc_ids: list[str] | None = None
+    """Restrict retrieval to these documents. Every mode except bypass; see below."""
 ```
 
 > The default value of `top_k` can be changed by the environment variable `TOP_K`.
@@ -339,6 +343,71 @@ the rendered system prompt and the user query fit. If not even the first chunk
 fits, the query returns no result without calling the answer model and a "Token
 budget left no room" warning is logged.
 
+#### Restricting a query to documents (`doc_ids`)
+
+`QueryParam(doc_ids=["doc-...", ...])` answers from the listed documents only,
+in every retrieval mode. Every chunk sent to the LLM, and every reference,
+comes from them.
+
+- **`naive`**: the chunk vector storage applies the filter inside its search,
+  so the query gets the selection's own `chunk_top_k` nearest chunks, not the
+  share of a store-wide top-k that happens to belong to it.
+- **`local`, `global`, `hybrid`, `mix`**: the query searches the selected
+  documents' chunks first (the question and each keyword list the mode uses),
+  and the `chunk_kg_refs` forward index turns those chunks into the entities
+  and relations they name. Local and global retrieval rank only those objects,
+  under the stores' usual thresholds, and keep a relation of a local entity
+  only when a chunk of the selection names it. Every entity and relation in
+  the context lists only the selected documents' chunks and file paths. In
+  `mix`, the vector chunks come from the question's filtered search.
+
+What the graph modes do not filter: an entity or relation **description** is a
+summary written across every document that mentions the object, so it can
+mention facts from an unselected document. The filter decides which objects
+and chunks reach the context, not what a description says.
+
+Data indexed before the forward index existed has no `chunk_kg_refs` rows: its
+chunks can still be retrieved, but they add no entities or relations, and the
+query logs a warning naming the tool that fills the rows,
+[`lightrag-rebuild-chunk-kg-refs`](../lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md).
+Run it again after renaming or merging entities: the rows record extraction,
+and a renamed object is missing from a filtered query until then. The
+mechanism, its bounds and its accepted residues are in
+[DocIdsGraphQueries.md](design/DocIdsGraphQueries.md).
+
+Before any retrieval, `aquery`, `aquery_data` and `aquery_llm` raise
+`QueryDocFilterError` (a `ValueError`; HTTP 400 on the REST API) when:
+
+- `doc_ids` is empty, or is not a list of ids;
+- the mode is `bypass`, which retrieves nothing;
+- an id names no document, or a document that is not `processed`;
+- the chunk vector storage cannot filter by document, or cannot filter this
+  selection (see the table below).
+
+Called directly, `kg_query` also refuses `doc_ids` unless it is given both
+`chunks_vdb` and `chunk_kg_refs`; `aquery`, `aquery_data` and `aquery_llm`
+pass them.
+
+The filter is a relevance setting, not access control: it narrows what one
+query reads and is not a security boundary between documents. Answers are
+cached per selection, so the same question over different documents is never
+served from another selection's cache entry.
+
+| Vector storage | `doc_ids` |
+|---|---|
+| `NanoVectorDBStorage`, `FaissVectorDBStorage` | exact search over the selection's chunks |
+| `PGVectorStorage` | `full_doc_id` filter, served by a `(workspace, full_doc_id)` index created at startup ([details](design/PgVectorFilteredSearch.md#filtering-chunks-by-document-doc_ids)) |
+| `QdrantVectorDBStorage` | `full_doc_id` filter, served by a keyword payload index created at startup |
+| `MilvusVectorDBStorage` | `full_doc_id` filter, served by the existing INVERTED index |
+| `MongoVectorDBStorage` | `full_doc_id` filter field of the Atlas Vector Search index. A new chunk index declares it. An index created before that is left alone and `doc_ids` is refused on it, while unfiltered queries keep working, until [`lightrag-migrate-mongo-doc-filter`](../lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md) adds the field (no restart needed) or `/documents/clear` rebuilds the emptied index with it |
+| `OpenSearchVectorDBStorage` | `terms` filter inside the k-NN search, on `full_doc_id` (mapped `keyword` in new indexes, and in older ones that had not mapped it yet) or on `full_doc_id.keyword` (older indexes whose rows mapped it dynamically). Refused when the field is mapped any other way, when the selection exceeds the index's `index.max_terms_count`, or for an id longer than the path's `ignore_above` (256 characters on `.keyword`) |
+
+A custom vector storage refuses `doc_ids` until it opts in: override
+`doc_filter_unavailable()` to return `None`, and make `query(..., doc_ids=...)`
+return only rows whose `full_doc_id` is in the set, each row carrying
+`full_doc_id`. LightRAG drops, and logs as an error, any returned row outside
+the selection.
+
 
 ### Streaming queries
 
@@ -369,6 +438,12 @@ retrieval has finished and the model call has started, so a streamed answer
 comes back as an async iterator that cannot be read with a plain `for` loop.
 There is no synchronous stream: for synchronous scripts that need a string,
 use `QueryParam(stream=False)`.
+
+The Ollama binding sends a streaming request only when the stream is first
+read, so it applies its chat retry policy to that read: a 429 is retried within
+the role's LLM timeout and other transient errors three times, which can delay
+the first chunk by that much. Errors after the first chunk are raised during
+iteration, so a partial answer is never replayed by the binding.
 
 
 ## LLM and Embedding Injection
@@ -1472,73 +1547,75 @@ For a practical demonstration of managing multiple isolated knowledge bases, see
 
 ## Insert
 
+Use any of these examples in place of `await rag.ainsert("Your text")` in
+[A Simple Program](#a-simple-program). They reuse the initialized `rag` inside
+`async def main()`. The synchronous `rag.insert(...)` wrapper is for scripts
+without a running event loop on the calling thread.
+
 * Basic Insert
 
 ```python
-rag.insert("Text")
+await rag.ainsert("Text")
 ```
 
 * Batch Insert
 
 ```python
-# Basic Batch Insert
-rag.insert(["TEXT1", "TEXT2", ...])
-
-# Batch Insert with custom batch size
-rag = LightRAG(
-    ...
-    working_dir=WORKING_DIR,
-    max_parallel_insert=4
-)
-rag.insert(["TEXT1", "TEXT2", "TEXT3", ...])  # Processed in batches of 4
+await rag.ainsert(["First document", "Second document", "Third document"])
 ```
 
-The `max_parallel_insert` parameter determines the number of documents processed concurrently. Default is **3**. Recommended to keep **below 10**, as the bottleneck typically lies with the LLM.
+Pass `max_parallel_insert=4` to the `LightRAG` constructor to process up to
+four documents concurrently. The input list can be longer. The default is
+**3** unless you set `MAX_PARALLEL_INSERT`. Keep the limit below 10 when the
+LLM is the bottleneck.
 
 * Insert with ID
 
-The number of documents and IDs must be the same.
+Supply one unique ID per document, in the same order as the input texts.
 
 ```python
-# Single text with ID
-rag.insert("TEXT1", ids=["ID_FOR_TEXT1"])
-
-# Multiple texts with IDs
-rag.insert(["TEXT1", "TEXT2", ...], ids=["ID_FOR_TEXT1", "ID_FOR_TEXT2"])
+await rag.ainsert("Project overview", ids=["overview"])
+await rag.ainsert(["April report", "May report"], ids=["report-04", "report-05"])
 ```
 
 * Insert using Pipeline
 
-`apipeline_enqueue_documents` and `apipeline_process_enqueue_documents` allow incremental insertion of documents in the background while the main thread continues executing.
+`ainsert` enqueues the documents and requests processing in one call. To
+enqueue several groups before starting an idle pipeline, split those steps.
+If the pipeline is already running, it can pick up new documents as soon as
+you enqueue them. Use the tracking ID to check the status of a group.
 
 ```python
-rag = LightRAG(..)
-await rag.apipeline_enqueue_documents(["TEXT1", "TEXT2"])
-# Your routine in loop
+track_id = await rag.apipeline_enqueue_documents(["Chapter one", "Chapter two"])
+await rag.apipeline_enqueue_documents(["Appendix"])
 await rag.apipeline_process_enqueue_documents()
+chapters = await rag.aget_docs_by_track_id(track_id)
 ```
 
 * Insert Multi-file Type Support
 
-The `textract` library supports reading TXT, DOCX, PPTX, CSV, and PDF:
+To insert text from a file, extract it first. This example requires the
+optional `textract` library and a local `TEXT.pdf` file.
 
 ```python
 import textract
 
 file_path = 'TEXT.pdf'
-text_content = textract.process(file_path)
-rag.insert(text_content.decode('utf-8'))
+text_content = await asyncio.to_thread(textract.process, file_path)
+await rag.ainsert(text_content.decode('utf-8'))
 ```
 
 * Citation Functionality
 
-By providing file paths, the system ensures sources can be traced back to their original documents:
+Pass one file path per document, in input order, to identify the sources in
+citations. LightRAG stores the filenames (`doc1.txt` and `doc2.txt` here).
+You still need to supply the text of each document.
 
 ```python
 documents = ["Document content 1", "Document content 2"]
 file_paths = ["path/to/doc1.txt", "path/to/doc2.txt"]
 
-rag.insert(documents, file_paths=file_paths)
+await rag.ainsert(documents, file_paths=file_paths)
 ```
 
 
@@ -1603,8 +1680,9 @@ endpoints of every relationship before writing any custom KG data.
 name first, otherwise the normalized name. The target may be an existing
 entity or a new normalized name created by the merge.
 `create_relation`, `edit_relation` and `delete_by_relation` resolve both
-endpoints the same way, and `get_entity_info`, `get_relation_info` and
-`GET /graph/entity/exists` resolve their names the same way too. A spelling
+endpoints the same way, and `get_entity_info`, `get_relation_info`,
+`GET /graph/entity/exists` and the `label` of `GET /graphs` resolve their names
+the same way too (only a literal `*` selects the whole graph there). A spelling
 `create_entity` accepted therefore addresses that entity, even though the
 stored name differs. Two spellings that resolve to one entity form a
 self-loop, which `create_relation` and `edit_relation` refuse.

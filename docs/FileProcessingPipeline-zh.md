@@ -253,7 +253,7 @@ Server 部署可以通过 `CUSTOM_CHUNKER=<注册名>`（或 `--custom-chunker`�
 
 `doc_status.metadata.custom_chunker` 独立记录最近一次尝试的注册名/版本及 `authoritative: false`，不改变 `chunk_method` 与 `chunk_opts`。该观察值跨重试/重置保留，仅供诊断，不是执行指令；只有真正调用回调的尝试才写它，显式 F/R/V/P 的尝试保留原观察值而不清空。持久化文档在配置身份变化或移除后重处理，每次尝试告警一次并按**当前配置**继续；无 selector 文档与 `C` 文档同样适用，因为两者都调用回调。已有的逐次 fallback 告警独立保留；作者提供的版本号无法检测同名同版本背后的实现变化。
 
-> `drop_references` 检测调参 `CHUNK_P_REFERENCES_TAIL_N`（默认 `0`：扫描全部内容块；正数表示只扫描文末最后 N 块）/ `CHUNK_P_REFERENCES_HEADINGS`（竖线分隔，默认 `References\|Bibliography\|参考文献`）仅经环境变量、运行时实时读取。drop_references可以通过环境变量 `CHUNK_P_DROP_REFERENCES` 设置为全局默认值。解析器标记为 `session_type="references"` 的块无论标题和位置都会被丢弃；目前只有 native DOCX 引擎会这样标记 Word 参考文献控件（“引用”选项卡插入的书目）。
+> `drop_references` 检测调参 `CHUNK_P_REFERENCES_TAIL_N`（默认 `0`：扫描全部内容块；正数表示只扫描文末最后 N 块）/ `CHUNK_P_REFERENCES_HEADINGS`（竖线分隔，默认 `References\|Bibliography\|参考文献\|참고문헌`；先忽略 `7.`、`第七章` 等前导编号；英文按单词边界、大小写不敏感匹配；CJK 前缀忽略空格，其后只能是标点或 `列表` / `목록` 等列表词，因此 `参考文献格式` 不会被丢弃）仅经环境变量、运行时实时读取。drop_references可以通过环境变量 `CHUNK_P_DROP_REFERENCES` 设置为全局默认值。解析器标记为 `session_type="references"` 的块无论标题和位置都会被丢弃；目前只有 native DOCX 引擎会这样标记 Word 参考文献控件（“引用”选项卡插入的书目）。
 
 ### 2.7 校验、优先级与回退
 
@@ -274,7 +274,7 @@ Server 部署可以通过 `CUSTOM_CHUNKER=<注册名>`（或 `--custom-chunker`�
 
 | 引擎 | 说明 | 支持的文件格式（后缀） |
 | --- | --- | --- |
-| `legacy` | 旧版提取方式，在加入流水线前集中提取内容 | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `odt` `tex` `epub` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` |
+| `legacy` | 旧版提取方式，在加入流水线前集中提取内容 | `txt` `md` `mdx` `pdf` `docx` `pptx` `xlsx` `rtf` `tex` `html` `htm` `csv` `json` `xml` `yaml` `yml` `log` `conf` `ini` `properties` `sql` `bat` `sh` `c` `h` `cpp` `hpp` `py` `java` `js` `ts` `swift` `go` `rb` `php` `css` `scss` `less` `ipynb` |
 | `native` | 内置智能结构化内容抽取器 | `docx` `md` `textpack` |
 | `mineru` | 外部 MinerU 内容提取引擎 | `pdf` `docx` `pptx` `xlsx` `png` `jpg` `jpeg` `jp2` `webp` `gif` `bmp`（可扩展，见 `MINERU_ADDITIONAL_SUFFIXES`） |
 | `docling` | 外部 Docling 内容提取引擎 | `pdf` `docx` `pptx` `xlsx` `md` `html` `xhtml` `png` `jpg` `jpeg` `tiff` `webp` `bmp`（可扩展，见 `DOCLING_ADDITIONAL_SUFFIXES`） |
@@ -310,8 +310,8 @@ native 直接解析 OOXML，能识别以下结构并写入对应 sidecar（sidec
 | 元素 | 抽取行为 | 落盘 |
 | --- | --- | --- |
 | 标题层级 | Heading 1–9（`pPr/outlineLvl` 或样式继承链推断），供 `P` 分块策略按标题切分 | `blocks.jsonl` |
-| 段落 | 含超链接文本、列表自动编号；修订追踪只保留最终文本（去掉删除部分） | `blocks.jsonl` |
-| 表格 | 2D 结构，自动展开合并单元格（colspan/rowspan）、提取跨页重复表头 | `tables.json` |
+| 段落 | 含超链接文本、列表自动编号；修订追踪只保留最终文本（去掉删除部分）；加了拼音指南（ruby，如拼音、日文振假名）的文字只保留文字本身，不保留标在上方的注音；用“插入符号”插入的 Symbol 字体字符（`±`、`≤`、`μ`）读成对应的 Unicode 字符，其他符号字体（Wingdings 等）的符号被丢弃，套用 Symbol 字体直接输入的文字按输入的字母读出（`a` 而不是 `α`）；嵌在另一个域代码里的域（`{ IF { PAGE } = 1 "one" "many" }`）与 Word 一样只输出外层域的结果，但外层域代码延续到下一段，或同一个 run 里既有嵌套域结果又有显示文字时，嵌套域结果会保留 | `blocks.jsonl` |
+| 表格 | 2D 结构，自动展开合并单元格（colspan/rowspan）、提取跨页重复表头；修订追踪删除的整行会被省略；修订追踪删除的单元格保留其网格列但内容为空，其后的单元格仍对齐各自的表头（Word 接受该删除后则会将其左移） | `tables.json` |
 | 图片 / drawing | 嵌入图片导出到资源目录，正文留占位符 | `drawings.json` + `<base>.blocks.assets/` |
 | 公式 | OMML → LaTeX，区分块级与行内 | `equations.json` |
 
@@ -336,7 +336,7 @@ native docx 会采集 Word 2013+ 写入的 `w14:paraId` 作为段落级溯源锚
 
 `native` 引擎除 `docx` 外还支持 Markdown：
 
-- `md`：按标题（ATX `#`）分块，识别 md 原生竖线表格（含表头）、HTML `<table>`（含 `<thead>`，保留 colspan/rowspan）、段落级公式（以 `$$` 开头并以 `$$` 结束的段落；行内 `$...$` 不识别）、内嵌图片（base64 data URL）。代码围栏（```` ``` ````）内的内容原样保留，不参与识别；文件开头的 YAML front matter（`---` 行之间）同样原样保留在 Preface 块开头。与 `docx` 一样，`md` 默认仍走 `legacy`，需用 `LIGHTRAG_PARSER=md:native` 或文件名 `[native]` hint 选择 native。
+- `md`：按标题（ATX `#`）分块，识别 md 原生竖线表格（含表头）、HTML `<table>`（含 `<thead>`，保留 colspan/rowspan）、段落级公式（以 `$$` 开头并以 `$$` 结束的段落；行内 `$...$` 不识别）、内嵌图片（base64 data URL）。代码围栏（```` ``` ````）内的内容原样保留，不参与识别；文件开头的 YAML front matter（`---` 行之间）同样原样保留在 Preface 块开头。顶格开始的代码围栏会结束前面的列表，代码块后缩进不超过三个空格的标题会开启新章节。与 `docx` 一样，`md` 默认仍走 `legacy`，需用 `LIGHTRAG_PARSER=md:native` 或文件名 `[native]` hint 选择 native。
 - `textpack`：TextBundle 规范的 zip 包（md 正文 + 资源目录，约定为 `assets/`，Bear / Ulysses 等导出格式）。只有 `native` 支持该后缀，因此无需 hint/规则即自动路由到 native。
   - **包内结构要求**（正文按扩展名定位，不要求固定叫 `text.markdown`，方便用任意 zip 工具自行打包）：
     - 正文文件名任意，扩展名为 `.md` 或 `.markdown` 即可。
@@ -670,10 +670,10 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
 - **`CHUNK_V_SENTENCE_SPLIT_REGEX`** —— str。默认值：
 
   ```text
-  (?<=[.?!])\s+|(?<=[。？！])
+  (?<=[.?!؟۔])\s+|(?<=[.?!؟۔]["'”’)\]])\s+|(?<=[.?!؟۔]["'”’)\]]{2})\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])
   ```
 
-  喂给 LangChain `SemanticChunker` 的句子切分正则。默认同时识别英文 `.?!`（要求后接空白，因此 `0.95` 不会被切开）和中文 `。？！`（不要求空白，适应中文连写）。env 值是原始正则，无需 JSON 引号。
+  喂给 LangChain `SemanticChunker` 的句子切分正则。默认同时识别英文 `.?!`、阿拉伯文问号 `؟` 与乌尔都文句号 `۔`（要求后接空白，因此 `0.95` 不会被切开）和中文 `。？！`（不要求空白，适应中文连写）；紧跟在 `。？！` 之后的一个或两个后引号或后括号（`”’」』）》】)`）归入该句，在其后切分；连续三个时该句与下一句保持相连。直引号 `"` 也用作前引号，因此不视为后引号。`.?!؟۔` 之后同样在一个或两个后引号或后括号（`"'”’)]`，此处直引号也算，因为其后必须有空白）之后切分，因此 `"Stop." Then` 在引号之后切开。env 值是原始正则，无需 JSON 引号。
 
 ##### V 的 Embedding 请求
 
@@ -738,7 +738,7 @@ chunker(tokenizer, content, chunk_token_size, **strategy_kwargs)   (分块时按
     "breakpoint_threshold_type": "percentile",                // percentile | standard_deviation | interquartile | gradient
     "breakpoint_threshold_amount": null,                      // null = LangChain 默认
     "buffer_size": 1,
-    "sentence_split_regex": "(?<=[.?!])\\s+|(?<=[。？！])"      // 默认正则兼容中英文句末标点
+    "sentence_split_regex": "(?<=[.?!؟۔])\\s+|(?<=[.?!؟۔][\"'”’)\\]])\\s+|(?<=[.?!؟۔][\"'”’)\\]]{2})\\s+|(?<=[。？！])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)])(?![」』）》】”’)])|(?<=[。？！][」』）》】”’)]{2})(?![」』）》】”’)])"      // 默认正则兼容中英文句末标点
                                                               // 仅可通过 env/SDK 配置（CHUNK_V_SENTENCE_SPLIT_REGEX）；REST 的
                                                               // `chunking.params` 传入该键会返回 422 —— 见 GHSA-32jh-39m7-8x84（ReDoS）
   },
@@ -899,7 +899,7 @@ __parsed__/<base>.docling_raw/
 - **文本接口**（`/documents/text`、`/documents/texts`）必须提供有效的 `file_source`，并按它的 basename 判定同名；缺失时直接返回 400。
 - **无来源文档**（SDK 调用 `insert` / `ainsert` 时不传 `file_paths`，`file_path` 记为 `unknown_source`）不参与同名查重——`unknown_source` 只是占位名，两份无来源文档不会因为它互相冲突——但**仍然按正文内容查重**：重复插入同一段正文依旧会被判为重复。空字符串与 `no-file-path` 同理。
 
-同一批入队内部、以及并发发起的两次入队，都不会双双穿透查重：后到的那条一定会被识别为重复并写为 `FAILED`。
+同一批入队内部、以及并发发起的两次入队，都不会双双穿透查重：后到的那条一定会被识别为重复并写为 `FAILED`。同一批内部，文档只与前面**实际录用**的文档比较：被判为重复的那条既不占用它的文件名，也不占用它的正文。因此库里已有旧版 `guide.docx` 时，一批里以 `guide.docx` 和 `handbook.docx` 提交同一段新正文，guide 判为同名重复，handbook 正常录用。
 
 ### 7.2 你会看到什么
 
@@ -910,10 +910,11 @@ __parsed__/<base>.docling_raw/
 | 文档列表多出一条 `FAILED`，`error_msg` 为 `File name already exists. Original doc_id: …, Status: …` | 批量入队或扫描时命中了文件名重复 |
 | `FAILED`，`error_msg` 为 `Identical content already exists under another filename. Original doc_id: …` | 命中了内容重复 |
 | `FAILED`，`error_msg` 为 `N existing documents already share this file name …` | 历史遗留的"一个文件名对应多条主记录"冲突，需要先按 doc id 修复 |
+| `FAILED`，`error_msg` 为 `Document ID collision. Supply distinct explicit IDs …` | 两份不同的文档对应到同一个 doc id：SDK 传入的 `ids` 已被另一份文档占用，或者一份无来源正文恰好等于另一份文档的文件名。换用互不相同的 `ids` 重新插入 |
 
-上传路径是 **fail-fast** 的：前两种情况直接 409，不写文件、也不在 `doc_status` 里留下任何痕迹。后三种会在文档列表里留下记录，但**记录形态不同**——运维时不能只按 `dup-` 前缀查找：
+上传路径是 **fail-fast** 的：前两种情况直接 409，不写文件、也不在 `doc_status` 里留下任何痕迹。后四种会在文档列表里留下记录，但**记录形态不同**——运维时不能只按 `dup-` 前缀查找：
 
-- **入队时发现的重复**（同名，或 `legacy` 路径上正文 hash 已存在）：新建一条 doc id 以 `dup-` 开头的 `FAILED` 记录，原文档不受影响。`metadata` 带 `duplicate_kind`（`filename` / `content_hash`）、`original_doc_id` 和 `original_track_id`，指向保留下来的那份正本。
+- **入队时发现的重复**（同名，或 `legacy` 路径上正文 hash 已存在）：新建一条 doc id 以 `dup-` 开头的 `FAILED` 记录，原文档不受影响。`metadata` 带 `duplicate_kind`（`filename` / `content_hash` / `id_conflict`）、`original_doc_id` 和 `original_track_id`，指向保留下来的那份正本。
 - **解析完成后才发现的内容重复**（`native` / `mineru` / `docling` 入队时还没有正文 hash）：**不会**新建 `dup-*` 记录，而是把本文档原有的 `doc-*` 记录就地改成 `FAILED`，写入 `metadata.is_duplicate=true` 与 `duplicate_kind=content_hash`，删掉本次临时写入的 `full_docs`，并把源文件归档到 `__parsed__`。
 - **`filename_conflict`**：库里已有多条主记录占用同一个文件名，系统**故意不替你选正本**，因此这条记录上的 `original_doc_id` 并不指向某个"保留下来的正本"——必须先按 [§7.3](#73-怎么处理) 修复冲突。
 
@@ -1195,7 +1196,7 @@ PENDING ─►├─ parse_queues["mineru"]  ─► [mineru 池  × N2] ─┼�
 | 子步骤 | 行为 |
 | --- | --- |
 | 引擎对比 | 若 `process_options` 隐含的引擎 ≠ `full_docs.parse_engine`，**仅 warn**，不重新解析。已抽取的内容是不可变事实，重新跑不同引擎会产生不一致。要切换引擎请先 delete 整个文档再重传。 |
-| 旧 chunks / 实体 / 关系清理 | 读 `status_doc.chunks_list` 收集旧 chunk id 集，调 `_purge_doc_chunks_and_kg(doc_id, chunk_ids)`：从 `chunks_vdb` / `text_chunks` 删除 chunk 行；按 `entity_chunks` / `relation_chunks` 反查受影响的实体 / 关系，对失去全部源的条目直接从图谱与向量库删除，对仍有其它文档贡献的条目调 `rebuild_knowledge_from_chunks` 用剩余 chunks 重建；最后删除 `full_entities` / `full_relations` 中本 doc 的索引行。purge 完成后 `status_doc.chunks_list = []` / `chunks_count = 0` 重置，避免后续 state-machine upsert 写回旧 ID。 |
+| 旧 chunks / 实体 / 关系清理 | 读 `status_doc.chunks_list` 收集旧 chunk id 集，调 `_purge_doc_chunks_and_kg(doc_id, chunk_ids)`：从 `chunks_vdb` / `text_chunks` / `chunk_kg_refs` 删除 chunk 行；按 `entity_chunks` / `relation_chunks` 反查受影响的实体 / 关系，对失去全部源的条目直接从图谱与向量库删除，对仍有其它文档贡献的条目调 `rebuild_knowledge_from_chunks` 用剩余 chunks 重建；最后删除 `full_entities` / `full_relations` 中本 doc 的索引行。purge 完成后 `status_doc.chunks_list = []` / `chunks_count = 0` 重置，避免后续 state-machine upsert 写回旧 ID。 |
 | `analyze_multimodal` | 对已启用模态，每次运行都会重新计算 sidecar item 分析并覆盖已有的 `llm_analyze_result`。由于 LLM cache 的存在重复计算通常会保持语义字段不变，只会重写 `analyze_time` 等运行时字段；cache miss，例如更换模型和提示词等，保存内容才可能与上次不同。 |
 | 重新分块 | 按新 `process_options.chunking` 选策略，参数从 `full_docs.chunk_options` 读取（入队快照，不会因续跑被覆盖；env 改动后老文档仍按入队那一刻的参数分块）。P 走 paragraph_semantic，F/R/V 走对应内置 chunker，C 走自定义 callback；若 callback 已移除，则告警后走 fixed-token fallback。 |
 | 实体抽取 / KG-skip | 按新 `process_options.skip_kg` 决定 |

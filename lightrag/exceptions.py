@@ -91,8 +91,8 @@ class ReasoningOnlyResponseError(RuntimeError):
     A ``<think>...</think>`` trace with nothing after it is a NON-empty
     string, so it would otherwise be returned, and cached, as the answer.
     Raised by ``lightrag.utils.reject_reasoning_only_answer`` for the sources
-    no binding check sees (inline ``<think>`` in ``content``, Zhipu, custom
-    LLM functions); the token-limit variant raises
+    no binding check sees (inline ``<think>`` in ``content``, custom LLM
+    functions); the token-limit variant raises
     :class:`EmptyTruncatedResponseError` instead.
     """
 
@@ -123,11 +123,10 @@ class ContentPolicyViolationError(RuntimeError):
       the caller's own limit. A policy stop is not truncation: flagged partial
       text must never be returned or cached as a complete answer.
 
-    Message-only constructor (a single positional string): ``lightrag.utils``
-    re-raises binding errors as ``type(e)(error_msg)`` and
-    ``create_prefixed_exception`` reconstructs via ``type(e)(*args)``, so
-    keyword-only structured fields would degrade to ``TypeError`` and lose the
-    type in doc_status.
+    Message-only constructor (a single positional string): ``create_prefixed_exception``
+    (used by ``lightrag.utils`` and ``lightrag.operate``) reconstructs via
+    ``type(e)(*args)``, so keyword-only structured fields would fall back to
+    ``RuntimeError`` and lose the type in doc_status.
 
     Streaming may raise after partial text was already yielded — accepted
     residue: the error tells the consumer the answer is flagged/incomplete.
@@ -831,6 +830,27 @@ class DocumentTextTooLargeError(ValueError):
         self.limit_bytes = limit_bytes
 
 
+class DocumentGraphTooLargeError(ValueError):
+    """Raised when a document names more graph objects than one preview may list.
+
+    ``aget_document_graph`` checks the counts in the document's anchor rows
+    before it reads the graph, and again once the edges deletion removes with
+    an endpoint are added to ``relation_count``. It refuses rather than
+    truncating: a partial ``exclusive_*`` list reads as the full deletion
+    impact.
+    """
+
+    def __init__(self, entity_count: int, relation_count: int, limit: int) -> None:
+        super().__init__(
+            f"Document names {entity_count} entities and {relation_count} "
+            f"relations ({entity_count + relation_count} objects), over the "
+            f"limit of {limit} objects."
+        )
+        self.entity_count = entity_count
+        self.relation_count = relation_count
+        self.limit = limit
+
+
 class ChunkBlockMatchError(ValueError):
     """Raised when a chunk's provenance cannot be located in the source document.
 
@@ -1289,3 +1309,10 @@ class VectorStorageEmptyError(RuntimeError):
         self.container = container
         self.source = source
         self.workspace = workspace
+
+
+class QueryDocFilterError(ValueError):
+    """``QueryParam.doc_ids`` cannot be used for this query: empty, an unknown
+    or unprocessed document, ``bypass`` mode, or a chunk vector storage that
+    cannot filter by document. Raised before any retrieval; the API answers
+    it with HTTP 400."""

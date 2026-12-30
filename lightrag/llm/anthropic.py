@@ -70,6 +70,12 @@ class InvalidResponseError(Exception):
 # the post-response moderation verdicts classified below fail once by design.
 _DEFAULT_MAX_RETRIES = 4
 
+# Stop reasons that mean generation hit a limit rather than finishing. The
+# non-streaming path wraps partial text in TruncatedResponse; the streaming
+# path has already yielded its text, so it emits the empty marker the
+# Ollama-compatible routes use to report done_reason="length".
+_TRUNCATION_STOP_REASONS = frozenset({"max_tokens", "model_context_window_exceeded"})
+
 
 def _refusal_error(stop_details: Any) -> ContentPolicyViolationError:
     """Build the error for ``stop_reason="refusal"``, naming the category.
@@ -229,8 +235,18 @@ async def anthropic_complete_if_cache(
         )
     )
 
+    # The Messages API accepts only user and assistant turns in ``messages``;
+    # a system turn in the history (an OpenAI-style chat client sends its
+    # system prompt that way) goes to the top-level ``system`` field instead.
+    # A blank one is dropped: the API rejects an empty text block.
     messages: list[dict[str, Any]] = []
-    messages.extend(history_messages)
+    history_system_texts: list[str] = []
+    for message in history_messages:
+        if message.get("role") == "system":
+            if message["content"].strip():
+                history_system_texts.append(message["content"])
+        else:
+            messages.append(message)
     if image_inputs:
         from lightrag.llm._vision_utils import normalize_image_inputs
 
@@ -265,17 +281,25 @@ async def anthropic_complete_if_cache(
             "stream": stream,
             **kwargs,
         }
+        system_blocks: list[dict[str, Any]] = []
         if system_prompt:
             if cache_system_prompt:
-                create_params["system"] = [
+                system_blocks.append(
                     {
                         "type": "text",
                         "text": system_prompt,
                         "cache_control": {"type": "ephemeral"},
                     }
-                ]
-            else:
+                )
+            elif not history_system_texts:
                 create_params["system"] = system_prompt
+            else:
+                system_blocks.append({"type": "text", "text": system_prompt})
+        system_blocks.extend(
+            {"type": "text", "text": text} for text in history_system_texts
+        )
+        if system_blocks:
+            create_params["system"] = system_blocks
         response = await anthropic_async_client.messages.create(**create_params)
     except APITimeoutError as e:
         # APITimeoutError subclasses APIConnectionError, so it must come first
@@ -362,7 +386,7 @@ async def anthropic_complete_if_cache(
                 # returned or cached as a complete answer.
                 raise _refusal_error(getattr(response, "stop_details", None))
             hit_context_limit = stop_reason == "model_context_window_exceeded"
-            truncated = stop_reason == "max_tokens" or hit_context_limit
+            truncated = stop_reason in _TRUNCATION_STOP_REASONS
             if content is None or (truncated and not content.strip()):
                 if truncated:
                     # Reasoning can use the remaining budget before any visible
@@ -415,6 +439,7 @@ async def anthropic_complete_if_cache(
     async def stream_response():
         usage_counts: dict[str, int] = {}
         decoder = StreamingUnicodeDecoder()
+        truncation_stop_reason: str | None = None
         try:
             async for event in response:
                 usage = getattr(event, "usage", None)
@@ -434,11 +459,14 @@ async def anthropic_complete_if_cache(
                 # before yielding more text: a refusal must reach the consumer
                 # as an error, never as a completed stream.
                 delta = getattr(event, "delta", None)
-                if getattr(delta, "stop_reason", None) == "refusal":
+                stop_reason = getattr(delta, "stop_reason", None)
+                if stop_reason == "refusal":
                     # The request is billed: count what it spent first.
                     if token_tracker and usage_counts:
                         token_tracker.add_usage(_tracker_usage(usage_counts.get))
                     raise _refusal_error(getattr(delta, "stop_details", None))
+                if stop_reason in _TRUNCATION_STOP_REASONS:
+                    truncation_stop_reason = stop_reason
                 content = (
                     event.delta.text
                     if hasattr(event, "delta")
@@ -454,6 +482,12 @@ async def anthropic_complete_if_cache(
                 yield tail
             if token_tracker and usage_counts:
                 token_tracker.add_usage(_tracker_usage(usage_counts.get))
+            if truncation_stop_reason is not None:
+                logger.warning(
+                    "Anthropic stream truncated by token limit "
+                    f"(stop_reason={truncation_stop_reason}), returning partial content"
+                )
+                yield TruncatedResponse("")
         except Exception as e:
             logger.error(f"Error in stream response: {str(e)}")
             raise

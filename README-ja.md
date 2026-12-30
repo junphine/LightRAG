@@ -36,6 +36,7 @@
       <a href="README.md"><img src="https://img.shields.io/badge/🇺🇸English-1a1a2e?style=for-the-badge"></a>
       <a href="README-ja.md"><img src="https://img.shields.io/badge/🇯🇵日本語版-1a1a2e?style=for-the-badge"></a>
       <a href="README-id.md"><img src="https://img.shields.io/badge/🇮🇩Bahasa%20Indonesia-1a1a2e?style=for-the-badge"></a>
+      <a href="README-ar.md"><img src="https://img.shields.io/badge/%D8%A7%D9%84%D8%B9%D8%B1%D8%A8%D9%8A%D8%A9-1a1a2e?style=for-the-badge"></a>
     </p>
     <p>
       <a href="https://pepy.tech/projects/lightrag-hku"><img src="https://static.pepy.tech/personalized-badge/lightrag-hku?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads"></a>
@@ -134,7 +135,7 @@ lightrag-server
 | ツール | 用途 | インストール方法 |
 |---|---|---|
 | git | リポジトリのクローン | システムのパッケージマネージャー |
-| [uv](https://docs.astral.sh/uv/) | 仮想環境と Python 依存関係。適切な Python（3.11+）がなければ自動でダウンロード | 上記の uv の説明を参照 |
+| [uv](https://docs.astral.sh/uv/) | 仮想環境と Python 依存関係。適切な Python（3.11–3.14）がなければ自動でダウンロード | 上記の uv の説明を参照 |
 | [bun](https://bun.sh/docs/installation) | WebUI のビルド | `curl -fsSL https://bun.sh/install \| bash`（Windows：`powershell -c "irm bun.sh/install.ps1 \| iex"`）。Linux 用スクリプトは `unzip` が必要で、最小構成の Debian / Ubuntu イメージには含まれていません：`sudo apt-get install -y unzip` |
 | make | 任意：`make dev` ショートカットと `make env-*` セットアップウィザード | システムのパッケージマネージャー |
 
@@ -158,7 +159,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` は `.venv/` に仮想環境を作成します。`source .venv/bin/activate`（Windows：`.venv\Scripts\activate`）で有効化してください。uv の代わりに pip を使う場合：`python -m venv .venv` で作成して有効化し、`pip install -e ./lightrag-cli -e ".[api]"`（または `pip install -e ./lightrag-cli -e ".[test,offline]"`）を実行します。`./lightrag-cli` はチェックアウトから `lightrag` コマンドをインストールします。省略すると pip は固定バージョンの `lightrag-cli` を PyPI から探します。
+`uv sync` は `.python-version` で固定された Python 3.12（CI と Docker イメージが使うバージョン）で `.venv/` に仮想環境を作成します。見つからない場合は uv がダウンロードし、`--python 3.13` または `UV_PYTHON` で別のバージョン（3.11 から 3.14。CI は 3.11、3.12、3.14 をテストしており、それより新しいバージョンは未検証です。spaCy 3.8 は 3.15 ではモデルを読み込めません）を選べます。`source .venv/bin/activate`（Windows：`.venv\Scripts\activate`）で有効化してください。uv の代わりに pip を使う場合：`python -m venv .venv` で作成して有効化し、`pip install -e ./lightrag-cli -e ".[api]"`（または `pip install -e ./lightrag-cli -e ".[test,offline]"`）を実行します。`./lightrag-cli` はチェックアウトから `lightrag` コマンドをインストールします。省略すると pip は固定バージョンの `lightrag-cli` を PyPI から探します。
 
 **ステップ 3 — WebUI のビルド**
 
@@ -591,6 +592,7 @@ LightRAG は、農業、コンピュータサイエンス、法律、混合ド�
 | [LLMProviderOptions.md](./docs/LLMProviderOptions.md) | provider 生成オプションの完全リファレンス（`OPENAI_LLM_*`、`OLLAMA_LLM_*`、`GEMINI_LLM_*`、`BEDROCK_LLM_*`、`*_EMBEDDING_*`、英語） |
 | [AsymmetricEmbedding.md](./docs/AsymmetricEmbedding.md) | クエリ／文書の非対称 embedding（`EMBEDDING_ASYMMETRIC`）とモデルごとのプレフィックス |
 | [MilvusConfigurationGuide.md](./docs/MilvusConfigurationGuide.md) | `vector_db_storage_cls_kwargs` を通じた Milvus インデックスパラメータのチューニング |
+| [QdrantTuningGuide.md](./docs/QdrantTuningGuide.md) | `QDRANT_*` 環境変数による Qdrant の量子化・ディスクベクトル・検索チューニング |
 
 **SDK と開発**
 
@@ -623,6 +625,14 @@ LightRAG は、農業、コンピュータサイエンス、法律、混合ド�
 **`migrate_llm_cache.py`** — `lightrag-migrate-llm-cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
 
 default モードのキャッシュ（抽出・要約・マルチモーダル解析・スマート見出し判定）を KV ストレージバックエンド間で移行し、workspace の分離を保ちます。
+
+**`migrate_mongo_doc_filter.py`** — `lightrag-migrate-mongo-doc-filter [--recreate]` — [README_MIGRATE_MONGO_DOC_FILTER.md](./lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md)
+
+`doc_ids` 対応以前に作成された MongoDB の chunk ベクトルインデックスに `full_doc_id` をフィルタフィールドとして追加し（Atlas が許す場合はインプレースで更新）、再起動なしで `doc_ids` クエリを使えるようにします。
+
+**`rebuild_chunk_kg_refs.py`** — `lightrag-rebuild-chunk-kg-refs [--apply]` — [README_REBUILD_CHUNK_KG_REFS.md](./lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)
+
+chunk tracking をもとに、このインデックス導入以前にインデックス化されたデータへ `chunk_kg_refs` 前方インデックスの行（各 chunk のエンティティとリレーション）を書き込みます。既定はドライランで、何も削除しません。サーバーの停止が必要です。
 
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 

@@ -1850,9 +1850,18 @@ class RedisDocStatusStorage(DocStatusStorage):
                                         sort_key = data.get(sort_field, "")
 
                                     doc_status = DocProcessingStatus.from_stored(data)
+                                    # A non-string timestamp cannot be sorted
+                                    # against ISO strings, nor serialized by
+                                    # the paginated REST response.
+                                    if not isinstance(
+                                        doc_status.created_at, str
+                                    ) or not isinstance(doc_status.updated_at, str):
+                                        raise TypeError(
+                                            "created_at/updated_at must be strings"
+                                        )
                                     all_docs.append((doc_id, doc_status, sort_key))
 
-                                except (json.JSONDecodeError, KeyError) as e:
+                                except (json.JSONDecodeError, KeyError, TypeError) as e:
                                     logger.error(
                                         f"[{self.workspace}] Error processing document {key}: {e}"
                                     )
@@ -2052,14 +2061,7 @@ class RedisDocStatusStorage(DocStatusStorage):
     ) -> Union[tuple[str, dict[str, Any]], None]:
         """Find an existing record whose content_hash field matches.
 
-        ``exclude_doc_id`` skips that row AND any row that merely points at it
-        (``is_duplicate`` naming it as ``original_doc_id``), so the duplicate
-        check can neither be answered with the row being processed nor with a
-        record of that row (see base contract). Redis has no content_hash index,
-        so this SCANs the keyspace either way — both exclusions are predicates
-        in the same pass, which is also why skipping a pointer row cannot
-        truncate the search: the scan keeps looking for the earliest remaining
-        holder.
+        Apply the base dedup exclusions during the scan before choosing a holder.
 
         Fail-closed: transport and decode failures PROPAGATE. ``None`` means
         "confirmed no other holder", and the dedup callers act on it
@@ -2109,7 +2111,7 @@ class RedisDocStatusStorage(DocStatusStorage):
                             ) from e
                         if doc_data.get("content_hash") != content_hash:
                             continue
-                        if self._row_points_at_as_duplicate(doc_data, exclude_doc_id):
+                        if self._skip_hash_marker(doc_data, exclude_doc_id):
                             continue
                         created = doc_data.get("created_at")
                         sort_key = (

@@ -11,7 +11,13 @@ from docx.oxml.ns import qn
 from typing import List
 
 from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
-from .ooxml import is_on
+from .fields import nested_field_results
+from .ooxml import (
+    MC_ALTERNATE_CONTENT,
+    is_on,
+    select_alternate_content_branch,
+    sym_text,
+)
 from .zip_budget import DocxTableExpansionBudget
 from .drawing_image_extractor import (
     DrawingExtractionContext,
@@ -82,6 +88,9 @@ def extract_text_from_run_table(
         elif tag == "noBreakHyphen":
             # Non-breaking hyphen, written as a plain hyphen like the body walker.
             text += "-"
+        elif tag == "sym":
+            # A character from Insert Symbol, read like the body walker.
+            text += sym_text(child)
         elif tag == "drawing":
             text += extract_drawing_placeholder_from_element(
                 child,
@@ -102,6 +111,14 @@ def extract_text_from_run_table(
                 context=drawing_context,
                 include_extended_attrs=True,
             )
+        elif tag == "ruby":
+            # A phonetic guide (ruby): the word in w:rubyBase only, as in the
+            # body walker.
+            base = child.find(qn_func("w:rubyBase"))
+            if base is not None:
+                text += extract_paragraph_content_table(
+                    base, qn_func, drawing_context=drawing_context
+                )
 
     # Apply superscript/subscript markup if needed
     if text and vert_align == "superscript":
@@ -133,13 +150,21 @@ def extract_paragraph_content_table(
         Text string with equations wrapped in <equation> tags
     """
     parts = []
+    # A nested field's result inside another field's code is not shown.
+    hidden = nested_field_results(para_elem)
 
     def append_from(node) -> None:
+        if not isinstance(node.tag, str):
+            return
         tag = node.tag.split("}")[-1]
         # Drop tracked-change deletions (w:del/w:moveFrom) and comment markers
         # (w:commentRangeStart/End, w:commentReference, w:annotationRef) so the
         # output only contains the final revised text without annotation glyphs.
-        if tag in _SKIP_PARAGRAPH_TAGS or is_hidden_inline_control(node):
+        if (
+            tag in _SKIP_PARAGRAPH_TAGS
+            or is_hidden_inline_control(node)
+            or node in hidden
+        ):
             return
         if tag == "r":
             parts.append(
@@ -157,14 +182,11 @@ def extract_paragraph_content_table(
             if latex:
                 parts.append(f"<equation>{latex}</equation>")
             return
-        if tag == "oMathPara":
-            from .omml import convert_omml_to_latex
-
-            for omath in node:
-                if omath.tag.split("}")[-1] == "oMath":
-                    latex = convert_omml_to_latex(omath)
-                    if latex:
-                        parts.append(f"<equation>{latex}</equation>")
+        if node.tag == MC_ALTERNATE_CONTENT:
+            branch = select_alternate_content_branch(node)
+            if branch is not None:
+                for child in branch:
+                    append_from(child)
             return
         for child in node:
             append_from(child)
@@ -249,6 +271,19 @@ def _grid_before(tr) -> int:
     return _grid_count(tr_pr.find(qn("w:gridBefore")) if tr_pr is not None else None, 0)
 
 
+def _grid_span(tc) -> int:
+    """Return how many grid columns a ``w:tc`` covers (``w:gridSpan``)."""
+    tc_pr = tc.find(qn("w:tcPr"))
+    # A span below 1 would stall or rewind the walk along the row: count it as 1.
+    return _grid_count(tc_pr.find(qn("w:gridSpan")) if tc_pr is not None else None, 1)
+
+
+def _row_grid_width(tr) -> int:
+    """Return how many grid columns a ``w:tr``'s cells reach: its
+    ``w:gridBefore`` plus every cell's ``w:gridSpan``."""
+    return _grid_before(tr) + sum(_grid_span(tc) for tc, _hidden in iter_cells(tr))
+
+
 def _nested_table_lines(
     tbl,
     parent: Table,
@@ -331,6 +366,10 @@ class TableExtractor:
           broke the merge. It keeps its own paraIds
 
         Grid alignment:
+        - The table is as wide as its ``w:tblGrid``; cells past a narrower grid
+          are left out. A table without grid columns (no ``w:tblGrid``, or one
+          with no ``w:gridCol``) is as wide as its widest row: its
+          ``w:gridBefore`` plus its cells' ``w:gridSpan``, so no cell is left out
         - A row that starts late (``w:gridBefore``) leaves its first grid
           columns empty, so its cells stay under the columns they are drawn in
         - Rows and cells inside a content control or custom XML markup count
@@ -385,6 +424,15 @@ class TableExtractor:
         num_cols = 0
         if tbl_grid is not None:
             num_cols = len(tbl_grid.findall(qn("w:gridCol")))
+        if num_cols == 0:
+            # No grid columns to read (Apache POI writes no w:tblGrid, pandoc
+            # before 2.14 an empty one): take the widest row, so that no cell
+            # is left out. A w:gridAfter adds no column, as it holds no cell.
+            # A grid narrower than its rows is still taken as written.
+            num_cols = max(
+                (_row_grid_width(tr) for tr in iter_blocks(tbl, _ROW_TAGS)),
+                default=0,
+            )
 
         if num_cols == 0:
             return {
@@ -440,10 +488,7 @@ class TableExtractor:
                 tcPr = tc.find(qn("w:tcPr"))
 
                 # Check gridSpan (horizontal merge)
-                # A span below 1 would stall or rewind grid_col: count it as 1.
-                grid_span = _grid_count(
-                    tcPr.find(qn("w:gridSpan")) if tcPr is not None else None, 1
-                )
+                grid_span = _grid_span(tc)
 
                 # Check vMerge (vertical merge)
                 vmerge_elem = None

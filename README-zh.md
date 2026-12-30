@@ -36,6 +36,7 @@
       <a href="README.md"><img src="https://img.shields.io/badge/🇺🇸English-1a1a2e?style=for-the-badge"></a>
       <a href="README-ja.md"><img src="https://img.shields.io/badge/🇯🇵日本語版-1a1a2e?style=for-the-badge"></a>
       <a href="README-id.md"><img src="https://img.shields.io/badge/🇮🇩Bahasa%20Indonesia-1a1a2e?style=for-the-badge"></a>
+      <a href="README-ar.md"><img src="https://img.shields.io/badge/%D8%A7%D9%84%D8%B9%D8%B1%D8%A8%D9%8A%D8%A9-1a1a2e?style=for-the-badge"></a>
     </p>
     <p>
       <a href="https://pepy.tech/projects/lightrag-hku"><img src="https://static.pepy.tech/personalized-badge/lightrag-hku?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads"></a>
@@ -134,7 +135,7 @@ lightrag-server
 | 工具 | 用途 | 安装方式 |
 |---|---|---|
 | git | 克隆仓库 | 系统包管理器 |
-| [uv](https://docs.astral.sh/uv/) | 创建虚拟环境、安装 Python 依赖；系统没有合适的 Python（3.11+）时会自动下载 | 见上方 uv 说明 |
+| [uv](https://docs.astral.sh/uv/) | 创建虚拟环境、安装 Python 依赖；系统没有合适的 Python（3.11–3.14）时会自动下载 | 见上方 uv 说明 |
 | [bun](https://bun.sh/docs/installation) | 构建 WebUI | `curl -fsSL https://bun.sh/install \| bash`（Windows：`powershell -c "irm bun.sh/install.ps1 \| iex"`）。Linux 安装脚本依赖 `unzip`，精简版 Debian / Ubuntu 镜像需先执行 `sudo apt-get install -y unzip` |
 | make | 可选：`make dev` 快捷命令和 `make env-*` 设置向导 | 系统包管理器 |
 
@@ -158,7 +159,7 @@ uv sync --extra api
 uv sync --extra test --extra offline
 ```
 
-`uv sync` 会在 `.venv/` 中创建虚拟环境，用 `source .venv/bin/activate` 激活（Windows：`.venv\Scripts\activate`）。使用 pip 而非 uv 时：`python -m venv .venv`，激活后执行 `pip install -e ./lightrag-cli -e ".[api]"`（或 `pip install -e ./lightrag-cli -e ".[test,offline]"`）。`./lightrag-cli` 从当前检出安装 `lightrag` 命令；省略它时 pip 会到 PyPI 查找固定版本的 `lightrag-cli`。
+`uv sync` 会在 `.venv/` 中创建虚拟环境，使用 `.python-version` 固定的 Python 3.12（CI 和 Docker 镜像使用的版本），本机没有时 uv 会自动下载；用 `--python 3.13` 或 `UV_PYTHON` 可选用其他版本（3.11 至 3.14；CI 测试 3.11、3.12 和 3.14，更新的版本未经测试：spaCy 3.8 在 3.15 上无法加载模型）。用 `source .venv/bin/activate` 激活（Windows：`.venv\Scripts\activate`）。使用 pip 而非 uv 时：`python -m venv .venv`，激活后执行 `pip install -e ./lightrag-cli -e ".[api]"`（或 `pip install -e ./lightrag-cli -e ".[test,offline]"`）。`./lightrag-cli` 从当前检出安装 `lightrag` 命令；省略它时 pip 会到 PyPI 查找固定版本的 `lightrag-cli`。
 
 **第 3 步：构建 WebUI**
 
@@ -591,6 +592,7 @@ LightRAG 在农业、计算机科学、法律和混合等领域均显著优于 N
 | [LLMProviderOptions.md](./docs/LLMProviderOptions.md) | provider 生成参数完整参考（`OPENAI_LLM_*`、`OLLAMA_LLM_*`、`GEMINI_LLM_*`、`BEDROCK_LLM_*`、`*_EMBEDDING_*`，英文） |
 | [AsymmetricEmbedding.md](./docs/AsymmetricEmbedding.md) | 查询/文档非对称 embedding（`EMBEDDING_ASYMMETRIC`）与各模型的前缀 |
 | [MilvusConfigurationGuide.md](./docs/MilvusConfigurationGuide.md) | 通过 `vector_db_storage_cls_kwargs` 调整 Milvus 索引参数 |
+| [QdrantTuningGuide.md](./docs/QdrantTuningGuide.md) | 通过 `QDRANT_*` 环境变量启用 Qdrant 量化、磁盘向量与搜索调优 |
 
 **SDK 与开发**
 
@@ -623,6 +625,14 @@ LightRAG 在农业、计算机科学、法律和混合等领域均显著优于 N
 **`migrate_llm_cache.py`** — `lightrag-migrate-llm-cache` — [README_MIGRATE_LLM_CACHE.md](./lightrag/tools/README_MIGRATE_LLM_CACHE.md)
 
 在不同 KV 存储后端之间迁移 default 模式缓存（抽取、摘要、多模态分析、智能标题判定），并保持 workspace 隔离。
+
+**`migrate_mongo_doc_filter.py`** — `lightrag-migrate-mongo-doc-filter [--recreate]` — [README_MIGRATE_MONGO_DOC_FILTER.md](./lightrag/tools/README_MIGRATE_MONGO_DOC_FILTER.md)
+
+为在支持 `doc_ids` 之前创建的 MongoDB chunk 向量索引添加 `full_doc_id` 过滤字段（Atlas 允许时原地更新），使 `doc_ids` 查询无需重启即可使用。
+
+**`rebuild_chunk_kg_refs.py`** — `lightrag-rebuild-chunk-kg-refs [--apply]` — [README_REBUILD_CHUNK_KG_REFS.md](./lightrag/tools/README_REBUILD_CHUNK_KG_REFS.md)
+
+根据 chunk tracking，为该索引出现之前已索引的数据写入 `chunk_kg_refs` 前向索引行（每个 chunk 的实体与关系）。默认仅试运行，从不删除任何内容。需先停止服务器。
 
 **`kg_integrity_repair.py`** — `python -m lightrag.tools.kg_integrity_repair [--apply]` — [README_KG_INTEGRITY_REPAIR.md](./lightrag/tools/README_KG_INTEGRITY_REPAIR.md)
 

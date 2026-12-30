@@ -24,6 +24,7 @@ from .utils import EmbeddingFunc, get_env_value, logger
 from .types import KnowledgeGraph
 from .exceptions import (
     PendingEmbeddingError,
+    QueryDocFilterError,
     StorageCapabilityError,
     StorageRecordNotFoundError,
 )
@@ -118,11 +119,12 @@ class QueryParam:
     """If True, enables streaming output for real-time responses."""
 
     top_k: int = get_env_value("TOP_K", DEFAULT_TOP_K, int)
-    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode."""
+    """Number of top items to retrieve. Represents entities in 'local' mode and relationships in 'global' mode.
+    Must be at least 1; a query with a smaller value raises ``QueryTopKError`` (a ``ValueError``)."""
 
     chunk_top_k: int = get_env_value("CHUNK_TOP_K", DEFAULT_CHUNK_TOP_K, int)
     """Number of text chunks to retrieve initially from vector search and keep after reranking.
-    If None, defaults to top_k value.
+    If None, defaults to top_k value. Otherwise must be at least 1, like ``top_k``.
     """
 
     max_entity_tokens: int = get_env_value(
@@ -141,10 +143,17 @@ class QueryParam:
     """Maximum total tokens budget for the entire query context (entities + relations + chunks + system prompt)."""
 
     hl_keywords: list[str] = field(default_factory=list)
-    """List of high-level keywords to prioritize in retrieval."""
+    """List of high-level keywords to prioritize in retrieval.
+
+    Each keyword is trimmed and blank ones are ignored; when neither list
+    holds a usable keyword, both are extracted from the query by the LLM.
+    """
 
     ll_keywords: list[str] = field(default_factory=list)
-    """List of low-level keywords to refine retrieval focus."""
+    """List of low-level keywords to refine retrieval focus.
+
+    Trimmed and filtered like ``hl_keywords``.
+    """
 
     # History messages are only sent to LLM for context, not used for retrieval
     conversation_history: list[dict[str, str]] = field(default_factory=list)
@@ -192,6 +201,40 @@ class QueryParam:
     can never read or replace it. Default ``False``, i.e. the prefix applies --
     including when ``user_prompt`` is empty, where the prefix alone becomes the
     instructions. Set this to True to take full control of the final text.
+    """
+
+    include_retrieval_diagnostics: bool = False
+    """Record the chunk IDs that survive each retrieval stage of this query.
+
+    When True, ``raw_data["metadata"]["retrieval_diagnostics"]`` lists chunk IDs
+    after retrieval, merge, rerank, ``chunk_top_k`` and token truncation, and in
+    the final context. The IDs come from the query being answered, with no extra
+    retrieval or LLM call. Of the HTTP endpoints, only ``/query/data`` returns
+    them. If retrieval runs but leaves no evidence, ``aquery_data`` includes
+    the stages reached in the failure metadata. Default False.
+    """
+
+    # Declared last for the same reason as ``disable_user_prompt_prefix``.
+    doc_ids: list[str] | None = None
+    """Answer from these documents only. ``None`` (default) searches all.
+
+    Supported in every retrieval mode; ``bypass`` refuses it. Every chunk
+    sent to the LLM, and every reference, comes from the listed documents. In
+    ``naive`` mode the chunk vector storage filters its own search. The graph
+    modes start from the selected documents' chunks and show only the
+    entities and relations those chunks name, each with only their chunks
+    and file paths; entity and relation descriptions are not filtered, since
+    each summarizes every document that mentions the object. Data indexed
+    before the ``chunk_kg_refs`` forward index existed adds no entities or
+    relations until ``lightrag-rebuild-chunk-kg-refs`` has run. See
+    docs/design/DocIdsGraphQueries.md.
+
+    The query fails with ``QueryDocFilterError`` before any retrieval when an
+    id does not name a PROCESSED document, or when the chunk vector storage
+    cannot filter by document (``BaseVectorStorage.doc_filter_unavailable``).
+
+    A relevance filter, not access control: it limits which chunks are
+    retrieved, and workspaces remain the isolation mechanism.
     """
 
 
@@ -566,7 +609,12 @@ class BaseVectorStorage(StorageNameSpace, ABC):
 
     @abstractmethod
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Query the vector storage and retrieve top_k results.
 
@@ -575,7 +623,57 @@ class BaseVectorStorage(StorageNameSpace, ABC):
             top_k: Number of top results to return
             query_embedding: Optional pre-computed embedding for the query.
                            If provided, skips embedding computation for better performance.
+            doc_ids: Return only rows whose ``full_doc_id`` is one of these
+                (the top ``top_k`` among them, not a filtered global top
+                ``top_k``), each row carrying its ``full_doc_id``. ``None``
+                searches every row; an empty collection returns ``[]``.
+
+        Rules for ``doc_ids``:
+
+        * Pass it only when :meth:`doc_filter_unavailable` returns ``None``.
+          An implementation that cannot honour it must raise
+          ``QueryDocFilterError`` (see :meth:`_doc_filter_ids`), never answer
+          unfiltered: callers rely on the filter for which documents an
+          answer may draw from.
+        * Callers still check each row's ``full_doc_id`` (a guard against a
+          backend that ignores the filter).
         """
+
+    def doc_filter_unavailable(self) -> str | None:
+        """Why ``query(doc_ids=...)`` cannot run now, or ``None`` when it can.
+
+        The default refuses: a storage opts in by overriding this and
+        honouring ``doc_ids`` in :meth:`query`. Built-in storages that support
+        it do so on the chunk namespace only (the one whose rows carry
+        ``full_doc_id``); callers must not assume the answer never changes.
+        """
+        return f"{type(self).__name__} cannot filter a vector search by document"
+
+    def _doc_filter_ids(self, doc_ids: Collection[str] | None) -> list[str] | None:
+        """``doc_ids`` as a sorted list, or ``None`` when unset.
+
+        Raises ``QueryDocFilterError`` with :meth:`doc_filter_unavailable`'s
+        reason when this storage cannot filter now. Implementations call it
+        first in :meth:`query`.
+        """
+        if doc_ids is None:
+            return None
+        if isinstance(doc_ids, str):
+            raise TypeError("doc_ids must be a collection of document ids")
+        reason = self.doc_filter_unavailable()
+        if reason is not None:
+            raise QueryDocFilterError(reason)
+        return sorted(set(doc_ids))
+
+    def _chunk_doc_filter_unavailable(self) -> str | None:
+        """The built-in storages' namespace rule: only rows that carry
+        ``full_doc_id`` (the chunk namespace) can be filtered by document."""
+        if "full_doc_id" in self.meta_fields:
+            return None
+        return (
+            f"{type(self).__name__} ({self.namespace}) stores no full_doc_id; "
+            f"only the chunk vector storage can filter by document"
+        )
 
     @abstractmethod
     async def upsert(self, data: dict[str, dict[str, Any]]) -> None:
@@ -720,7 +818,10 @@ class BaseVectorStorage(StorageNameSpace, ABC):
 
         Returns:
             Dictionary mapping IDs to their vector embeddings
-            Format: {id: [vector_values], ...}
+            Format: {id: [vector_values], ...}. Each list belongs to the
+            caller: editing it must not change what the storage holds or
+            will write, so an implementation returning a buffered vector
+            returns a copy.
         """
         pass
 
@@ -2143,38 +2244,13 @@ class DocStatusStorage(BaseKVStorage, ABC):
 
         Args:
             content_hash: The content hash value to search for.
-            exclude_doc_id: When set, TWO kinds of row are not a match and the
-                lookup returns the earliest remaining holder (or None):
-
-                1. the row with this id — which lets the duplicate check
-                   exclude the very row being processed (whose own content_hash
-                   is already persisted) in a single bounded/indexed query,
-                   instead of a full-store scan fallback;
-                2. a row that merely POINTS at it: ``metadata.is_duplicate``
-                   true with ``metadata.original_doc_id == exclude_doc_id``.
-                   Such a row is not an independent holder of the content — it
-                   is a record that this content belongs to ``exclude_doc_id``
-                   — so returning it makes the asking document a duplicate of a
-                   record of ITSELF. Both rows then carry
-                   ``is_duplicate=true`` naming each other and the canonical
-                   source they share is left with no primary at all, which the
-                   repair endpoint cannot settle (it only accepts a current
-                   primary candidate) and which a re-upload cannot undo (the
-                   doc id is derived from the file name, so it asks about the
-                   very id the pointer names). Reachable with no race through
-                   a source-conflict repair: it demotes losing candidates with
-                   ``original_doc_id=<the kept primary>``, and a kept primary
-                   that was not parsed yet reaches its post-parse duplicate
-                   check afterwards with the hash the demoted row still holds.
-
-                Skipping such a row must not stop the search: the point is the
-                EARLIEST holder that is not one of these two, so an
-                implementation that filtered one result after the fact would
-                hide a genuine third holder behind a pointer row and re-admit
-                the duplicate it was asked about. Every backend MUST honour
-                both exclusions where it selects (in-query, or inside the
-                implementation over a bounded ordered window) so the exclusion
-                never widens the scan and never truncates the search.
+            exclude_doc_id: Skip this id, content-hash duplicate markers, and
+                duplicate rows pointing back to this id. A source-conflict
+                repair retains the demoted document's content, so it remains
+                a holder for other callers. Apply these exclusions before
+                selecting the earliest match. With no id, include all rows.
+                The reason for each exclusion and the per-backend mechanism
+                are in ``docs/design/ContentHashHolderSelection.md``.
 
                 This keyword was added to an already-abstract method, so a
                 subclass carrying the older ``(self, content_hash)`` signature
@@ -2190,19 +2266,22 @@ class DocStatusStorage(BaseKVStorage, ABC):
         """
 
     @staticmethod
-    def _row_points_at_as_duplicate(row: Any, doc_id: str | None) -> bool:
-        """Is ``row`` merely a record that its content belongs to ``doc_id``?
+    def _skip_hash_marker(row: dict[str, Any], exclude_doc_id: str | None) -> bool:
+        """Whether this duplicate record must be skipped by the dedup lookup.
 
-        The second half of ``get_doc_by_content_hash``'s ``exclude_doc_id``
-        predicate (see its contract), shared so the backends that filter rows in
-        Python read the same ``metadata`` the ones that filter in-query do.
+        A source-conflict repair writes no ``duplicate_kind``, so the rows it
+        demotes stay holders for every caller but the primary they point at.
         """
-        if not doc_id or not isinstance(row, dict):
-            return False
         metadata = row.get("metadata")
-        if not isinstance(metadata, dict) or not metadata.get("is_duplicate"):
-            return False
-        return metadata.get("original_doc_id") == doc_id
+        return (
+            exclude_doc_id is not None
+            and isinstance(metadata, dict)
+            and bool(metadata.get("is_duplicate"))
+            and (
+                metadata.get("duplicate_kind") == "content_hash"
+                or metadata.get("original_doc_id") == exclude_doc_id
+            )
+        )
 
     # ------------------------------------------------------------------
     # Memory-bounding scheduling API (Phase 1). The paging / batch / source

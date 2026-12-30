@@ -362,6 +362,15 @@ _PGVECTOR_MAX_EF_SEARCH = 1000
 _DISTANCE_COLUMN = "_distance"
 
 
+# Transaction-scoped advisory lock under which one server at a time ensures
+# a chunk table's doc_ids index ($1 = index name). Transaction-scoped so that
+# a transaction-pooling proxy keeps the lock, the check and the build on one
+# backend; it is released by the COMMIT or ROLLBACK that ends the build.
+_DOC_FILTER_INDEX_LOCK_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))"
+)
+
+
 def _with_distance_resort(sql: str, vector_cast: str) -> str:
     """Wrap an IVFFLAT vector query so its rows come back in distance order.
 
@@ -3638,6 +3647,23 @@ def _config_row_payload(row: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in row.items() if k not in _CONFIG_ROW_COLUMNS}
 
 
+def _decode_chunk_kg_refs_row(row: dict[str, Any]) -> None:
+    """Decode a ``LIGHTRAG_CHUNK_KG_REFS`` result in place: both JSONB
+    columns back to lists, like the anchor namespaces' reads."""
+    for column in ("entity_names", "relation_pairs"):
+        value = row.get(column)
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                value = []
+        row[column] = value if isinstance(value, list) else []
+    create_time = row.get("create_time", 0)
+    update_time = row.get("update_time", 0)
+    row["create_time"] = create_time
+    row["update_time"] = create_time if update_time == 0 else update_time
+
+
 def _config_row_from_pg(row: dict[str, Any]) -> dict[str, Any]:
     """Rebuild the KV row a caller expects from a ``LIGHTRAG_CONFIG`` result."""
     payload = row.get("value")
@@ -3825,6 +3851,10 @@ class PGKVStorage(BaseKVStorage):
             response["create_time"] = create_time
             response["update_time"] = create_time if update_time == 0 else update_time
 
+        # Special handling for CHUNK_KG_REFS namespace
+        if response and is_namespace(self.namespace, NameSpace.KV_STORE_CHUNK_KG_REFS):
+            _decode_chunk_kg_refs_row(response)
+
         # Special handling for ENTITY_CHUNKS namespace
         if response and is_namespace(self.namespace, NameSpace.KV_STORE_ENTITY_CHUNKS):
             # Parse chunk_ids JSON string back to list
@@ -4010,6 +4040,12 @@ class PGKVStorage(BaseKVStorage):
                 update_time = result.get("update_time", 0)
                 result["create_time"] = create_time
                 result["update_time"] = create_time if update_time == 0 else update_time
+
+        # Special handling for CHUNK_KG_REFS namespace
+        if results and is_namespace(self.namespace, NameSpace.KV_STORE_CHUNK_KG_REFS):
+            for result in results:
+                if result:
+                    _decode_chunk_kg_refs_row(result)
 
         # Special handling for ENTITY_CHUNKS namespace
         if results and is_namespace(self.namespace, NameSpace.KV_STORE_ENTITY_CHUNKS):
@@ -4229,6 +4265,23 @@ class PGKVStorage(BaseKVStorage):
                         k,
                         json.dumps(v["chunk_ids"]),
                         v["count"],
+                        current_time,
+                        current_time,
+                    )
+                )
+                await _cooperative_yield(i)
+        elif is_namespace(self.namespace, NameSpace.KV_STORE_CHUNK_KG_REFS):
+            upsert_sql = SQL_TEMPLATES["upsert_chunk_kg_refs"]
+            current_time = datetime.datetime.now(timezone.utc).replace(tzinfo=None)
+            for i, (k, v) in enumerate(data.items(), start=1):
+                # Tuple order must match SQL: (workspace, id, entity_names,
+                #   relation_pairs, create_time, update_time)
+                batch_values.append(
+                    (
+                        self.workspace,
+                        k,
+                        json.dumps(v["entity_names"]),
+                        json.dumps(v["relation_pairs"]),
                         current_time,
                         current_time,
                     )
@@ -4636,6 +4689,76 @@ class PGVectorStorage(BaseVectorStorage):
             )
 
     @staticmethod
+    async def _ensure_doc_filter_index(
+        db: PostgreSQLDB, table_name: str, base_table: str
+    ) -> None:
+        """Ensure the ``(workspace, full_doc_id)`` btree on a chunk table.
+
+        Without it a ``doc_ids`` search reaches its rows only through the
+        vector index's bounded iterative scan, which returns few or none of a
+        small selection's rows (docs/design/PgVectorFilteredSearch.md).
+
+        Rules:
+
+        * The build is a plain ``CREATE INDEX`` in one transaction that first
+          takes a transaction-scoped advisory lock, all on one connection:
+          servers starting together take turns and the later ones find the
+          index; a transaction-pooling proxy keeps the transaction on one
+          backend; a failed build rolls back and leaves no INVALID index.
+        * Never ``CONCURRENTLY`` (it cannot run in a transaction, and two
+          concurrent builds deadlock and leave an INVALID index), and never
+          through ``db.query`` / ``db.execute`` once the connection is held
+          (a pool of one would wait forever).
+        * Writes to the table wait for the build: once, at the first start
+          after the upgrade. Reads do not.
+        * An INVALID index can only come from outside this method; it is
+          reported, never dropped. A failure is logged and the filter still
+          works, at the lower recall.
+        """
+        if base_table != "LIGHTRAG_VDB_CHUNKS":
+            return
+        index_name = _safe_index_name(table_name, "workspace_full_doc_id")
+        # Scoped to the table: index names repeat across schemas.
+        valid_sql = (
+            "SELECT i.indisvalid AS valid FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE c.relname = $1 AND i.indrelid = to_regclass($2)"
+        )
+        try:
+            row = await db.query(valid_sql, [index_name, table_name])
+            if row and row.get("valid"):
+                return
+            async with db.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(_DOC_FILTER_INDEX_LOCK_SQL, index_name)
+                    # Re-read under the lock: the last holder may have built it.
+                    row = await conn.fetchrow(valid_sql, index_name, table_name)
+                    if row and row["valid"]:
+                        return
+                    if row:
+                        logger.warning(
+                            f"PostgreSQL, index {index_name} on {table_name} is "
+                            f"INVALID (an interrupted CREATE INDEX CONCURRENTLY run "
+                            f"outside LightRAG?); left as it is. Run "
+                            f"'DROP INDEX {index_name}' and restart to rebuild it"
+                        )
+                        return
+                    logger.info(
+                        f"PostgreSQL, Creating index {index_name} on {table_name}; "
+                        f"writes to it wait for the build"
+                    )
+                    await conn.execute(
+                        f"CREATE INDEX IF NOT EXISTS {index_name} "
+                        f"ON {table_name} (workspace, full_doc_id)"
+                    )
+        except Exception as e:
+            logger.warning(
+                f"PostgreSQL, Failed to create index {index_name} on {table_name} "
+                f"({type(e).__name__}): {e}; doc_ids searches fall back to the "
+                f"vector index and may return fewer rows"
+            )
+
+    @staticmethod
     async def _pg_migration_in_progress(
         db: PostgreSQLDB, table_name: str, workspace: str
     ) -> bool:
@@ -4840,6 +4963,92 @@ class PGVectorStorage(BaseVectorStorage):
         return scanned
 
     @staticmethod
+    async def _check_legacy_vector_dimension(
+        db: PostgreSQLDB,
+        legacy_table_name: str,
+        table_name: str,
+        workspace: str,
+        embedding_dim: int,
+        legacy_count: int,
+    ) -> None:
+        """Refuse legacy rows whose vectors are in another embedding space.
+
+        Raises ``VectorSpaceMismatchError`` when this workspace's legacy rows
+        have a dimension other than ``embedding_dim``; call it before anything
+        is created or migrated. A sample with no vector never refuses, and a
+        failed probe is a ``DataMigrationError``, never the refusal.
+        """
+        if legacy_count <= 0:
+            return
+        legacy_dim = None
+        try:
+            sample_query = f"SELECT content_vector FROM {legacy_table_name} WHERE workspace = $1 LIMIT 1"
+            sample_result = await db.query(sample_query, [workspace])
+            # Fix: Use 'is not None' instead of truthiness check to avoid
+            # NumPy array boolean ambiguity error
+            if sample_result and sample_result.get("content_vector") is not None:
+                vector_data = sample_result["content_vector"]
+                # pgvector returns list directly, but may also return NumPy arrays
+                # when register_vector codec is active on the connection
+                if isinstance(vector_data, (list, tuple)):
+                    legacy_dim = len(vector_data)
+                elif hasattr(vector_data, "__len__") and not isinstance(
+                    vector_data, str
+                ):
+                    # Handle NumPy arrays and other array-like objects
+                    legacy_dim = len(vector_data)
+                elif hasattr(vector_data, "dimensions") and callable(
+                    vector_data.dimensions
+                ):
+                    # pgvector HalfVector / SparseVector expose dimensions()
+                    legacy_dim = vector_data.dimensions()
+                elif isinstance(vector_data, str):
+                    import json
+
+                    vector_list = json.loads(vector_data)
+                    legacy_dim = len(vector_list)
+
+            # Only the STORED side needs a presence check here:
+            # `embedding_dim` is non-None by the guard at the top of
+            # setup_table, so an undeclared dimension can never
+            # reach the typed refusal below.
+            if legacy_dim and legacy_dim != embedding_dim:
+                logger.error(
+                    f"PostgreSQL: Dimension mismatch detected! "
+                    f"Legacy table '{legacy_table_name}' has {legacy_dim}d vectors, "
+                    f"but new embedding model expects {embedding_dim}d."
+                )
+                # Typed refusal, not DataMigrationError: nothing is
+                # being migrated, and `lightrag-rebuild-vdb` recovers
+                # from exactly this condition by dropping the
+                # container and rebuilding it from the graph. It can
+                # only do that if the refusal is distinguishable from
+                # a database outage. See
+                # docs/design/VectorSpaceProvenance.md.
+                raise VectorSpaceMismatchError(
+                    backend="PGVectorStorage",
+                    container=legacy_table_name,
+                    expected_dim=embedding_dim,
+                    stored_dim=legacy_dim,
+                    detail=(
+                        f"Its {legacy_count} row(s) for workspace "
+                        f"'{workspace}' would otherwise be migrated "
+                        f"into '{table_name}'."
+                    ),
+                )
+
+        except (DataMigrationError, VectorSpaceMismatchError):
+            # Re-raise as-is to preserve specific error messages --
+            # and, for the refusal, its type: reframing it as a
+            # migration failure below would hide it from the only
+            # tool that can clear it.
+            raise
+        except Exception as e:
+            raise DataMigrationError(
+                f"Could not verify legacy table vector dimension: {e}"
+            ) from e
+
+    @staticmethod
     async def setup_table(
         db: PostgreSQLDB,
         table_name: str,
@@ -4852,9 +5061,9 @@ class PGVectorStorage(BaseVectorStorage):
         Setup PostgreSQL table with migration support from legacy tables.
 
         Ensure final table has workspace isolation index.
-        Check vector dimension compatibility before new table creation.
+        Check vector dimension compatibility before creating the target table or migrating workspace rows into an existing one.
         Drop legacy table if it exists and is empty.
-        Only migrate data from legacy table to new table when new table first created and legacy table is not empty.
+        Migrate data from legacy table to new table when the target table holds no rows for this workspace (or an earlier migration was interrupted).
         This function must be call ClientManager.get_client() to legacy table is migrated to latest schema.
 
         Args:
@@ -4910,6 +5119,7 @@ class PGVectorStorage(BaseVectorStorage):
             new_table_exists and (table_name.lower() == legacy_table_name.lower())
         ):
             await db._create_vector_index(table_name, embedding_dim)
+            await PGVectorStorage._ensure_doc_filter_index(db, table_name, base_table)
 
             workspace_count_query = (
                 f"SELECT COUNT(*) as count FROM {table_name} WHERE workspace = $1"
@@ -4936,78 +5146,14 @@ class PGVectorStorage(BaseVectorStorage):
                 count_result = await db.query(count_query, [workspace])
                 legacy_count = count_result.get("count", 0) if count_result else 0
 
-                if legacy_count > 0:
-                    legacy_dim = None
-                    try:
-                        sample_query = f"SELECT content_vector FROM {legacy_table_name} WHERE workspace = $1 LIMIT 1"
-                        sample_result = await db.query(sample_query, [workspace])
-                        # Fix: Use 'is not None' instead of truthiness check to avoid
-                        # NumPy array boolean ambiguity error
-                        if (
-                            sample_result
-                            and sample_result.get("content_vector") is not None
-                        ):
-                            vector_data = sample_result["content_vector"]
-                            # pgvector returns list directly, but may also return NumPy arrays
-                            # when register_vector codec is active on the connection
-                            if isinstance(vector_data, (list, tuple)):
-                                legacy_dim = len(vector_data)
-                            elif hasattr(vector_data, "__len__") and not isinstance(
-                                vector_data, str
-                            ):
-                                # Handle NumPy arrays and other array-like objects
-                                legacy_dim = len(vector_data)
-                            elif hasattr(vector_data, "dimensions") and callable(
-                                vector_data.dimensions
-                            ):
-                                # pgvector HalfVector / SparseVector expose dimensions()
-                                legacy_dim = vector_data.dimensions()
-                            elif isinstance(vector_data, str):
-                                import json
-
-                                vector_list = json.loads(vector_data)
-                                legacy_dim = len(vector_list)
-
-                        # Only the STORED side needs a presence check here:
-                        # `embedding_dim` is non-None by the guard at the top of
-                        # this function, so an undeclared dimension can never
-                        # reach the typed refusal below.
-                        if legacy_dim and legacy_dim != embedding_dim:
-                            logger.error(
-                                f"PostgreSQL: Dimension mismatch detected! "
-                                f"Legacy table '{legacy_table_name}' has {legacy_dim}d vectors, "
-                                f"but new embedding model expects {embedding_dim}d."
-                            )
-                            # Typed refusal, not DataMigrationError: nothing is
-                            # being migrated, and `lightrag-rebuild-vdb` recovers
-                            # from exactly this condition by dropping the
-                            # container and rebuilding it from the graph. It can
-                            # only do that if the refusal is distinguishable from
-                            # a database outage. See
-                            # docs/design/VectorSpaceProvenance.md.
-                            raise VectorSpaceMismatchError(
-                                backend="PGVectorStorage",
-                                container=legacy_table_name,
-                                expected_dim=embedding_dim,
-                                stored_dim=legacy_dim,
-                                detail=(
-                                    f"Its {legacy_count} row(s) for workspace "
-                                    f"'{workspace}' would otherwise be migrated "
-                                    f"into '{table_name}'."
-                                ),
-                            )
-
-                    except (DataMigrationError, VectorSpaceMismatchError):
-                        # Re-raise as-is to preserve specific error messages --
-                        # and, for the refusal, its type: reframing it as a
-                        # migration failure below would hide it from the only
-                        # tool that can clear it.
-                        raise
-                    except Exception as e:
-                        raise DataMigrationError(
-                            f"Could not verify legacy table vector dimension: {e}. "
-                            f"Proceeding with caution..."
-                        )
+                await PGVectorStorage._check_legacy_vector_dimension(
+                    db,
+                    legacy_table_name,
+                    table_name,
+                    workspace,
+                    embedding_dim,
+                    legacy_count,
+                )
 
             await PGVectorStorage._pg_create_table(
                 db, table_name, base_table, embedding_dim
@@ -5016,6 +5162,9 @@ class PGVectorStorage(BaseVectorStorage):
 
             if not legacy_exists:
                 await db._create_vector_index(table_name, embedding_dim)
+                await PGVectorStorage._ensure_doc_filter_index(
+                    db, table_name, base_table
+                )
                 logger.info(
                     "Ensure this new table creation is caused by new workspace setup and not an unexpected embedding model change."
                 )
@@ -5023,6 +5172,7 @@ class PGVectorStorage(BaseVectorStorage):
 
         # Ensure vector index is created
         await db._create_vector_index(table_name, embedding_dim)
+        await PGVectorStorage._ensure_doc_filter_index(db, table_name, base_table)
 
         # Case 2: Legacy table exist
         if legacy_exists:
@@ -5087,6 +5237,20 @@ class PGVectorStorage(BaseVectorStorage):
                         "version; see docs/design/PostgresLegacyVectorMigration.md."
                     )
                 return
+
+            # A target table that already existed was never dimension-checked
+            # above, but Case 3 below migrates legacy rows into it all the same.
+            # Refuse only here, after the empty-legacy and already-migrated
+            # returns, which migrate nothing.
+            if new_table_exists:
+                await PGVectorStorage._check_legacy_vector_dimension(
+                    db,
+                    legacy_table_name,
+                    table_name,
+                    workspace,
+                    embedding_dim,
+                    legacy_count,
+                )
 
             # Case 3: Legacy has workspace data and the new table is empty for
             #         the workspace, or an earlier migration was interrupted
@@ -5633,9 +5797,23 @@ class PGVectorStorage(BaseVectorStorage):
             )
 
     #################### query method ###############
+    def doc_filter_unavailable(self) -> str | None:
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """Similarity search; ``doc_ids`` filters the chunk table by
+        ``full_doc_id``, served by the btree ``setup_table`` ensures (see
+        docs/design/PgVectorFilteredSearch.md)."""
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed is not None and not allowed:
+            return []
         if query_embedding is not None:
             embedding = query_embedding
         else:
@@ -5653,7 +5831,13 @@ class PGVectorStorage(BaseVectorStorage):
             else "vector"
         )
         sql = SQL_TEMPLATES[self.namespace].format(
-            table_name=self.table_name, vector_cast=vector_cast
+            table_name=self.table_name,
+            vector_cast=vector_cast,
+            doc_filter=(
+                ""
+                if allowed is None
+                else "\n                AND full_doc_id = ANY($5::varchar[])"
+            ),
         )
         # IVFFLAT iterative scan is relaxed_order only: restore distance order.
         resort = (
@@ -5668,6 +5852,8 @@ class PGVectorStorage(BaseVectorStorage):
             "top_k": top_k,
             "embedding": embedding,
         }
+        if allowed is not None:
+            params["doc_ids"] = allowed
         results = await self.db.query(
             sql,
             params=list(params.values()),
@@ -6678,14 +6864,8 @@ class PGDocStatusStorage(DocStatusStorage):
 
         Replaces the base-class full-table scan with an indexed query on
         ``workspace + content_hash``. Empty strings are treated as a miss
-        to align with the partial-index predicate. ``exclude_doc_id`` adds an
-        indexed ``AND id != $3`` plus a jsonb predicate dropping any row that
-        merely POINTS at that id (``is_duplicate`` naming it as
-        ``original_doc_id``), so the duplicate check gets the earliest holder
-        that is neither the row being processed nor a record of it, in one
-        bounded query (see base contract). Both are WHERE predicates on the same
-        indexed scan, so skipping a pointer row cannot truncate the search —
-        ``LIMIT 1`` still returns the earliest row that survives them.
+        to align with the partial-index predicate. For deduplication, apply the base
+        exclusions before applying the limit.
         """
         if not content_hash:
             return None
@@ -6694,17 +6874,17 @@ class PGDocStatusStorage(DocStatusStorage):
         exclude_clause = ""
         if exclude_doc_id is not None:
             params.append(exclude_doc_id)
-            # Same ``(metadata->>'is_duplicate')::boolean`` reading as
-            # ``_PRIMARY_PREDICATE`` — one interpretation of that flag per
-            # backend, and a non-boolean value raises (fail closed) instead of
-            # silently deciding. ``original_doc_id`` is COALESCEd because a NULL
-            # would make the whole NOT(...) NULL, and a WHERE that is NULL drops
-            # the row — filtering out a duplicate marker that recorded no
-            # original, which is not what this excludes.
+            # Same ``::boolean`` reading of the flag as ``_PRIMARY_PREDICATE``:
+            # a non-boolean value raises instead of silently deciding. Both
+            # compared fields are COALESCEd because a NULL would make the whole
+            # NOT (...) NULL, and a WHERE that is NULL drops the row: a
+            # repair-demoted holder (no ``duplicate_kind``) would be excluded.
+            exclude_param = f"${len(params)}"
             exclude_clause = (
-                f" AND id <> ${len(params)} AND NOT ("
-                "COALESCE((metadata->>'is_duplicate')::boolean, false) "
-                f"AND COALESCE(metadata->>'original_doc_id', '') = ${len(params)})"
+                f" AND id <> {exclude_param}"
+                " AND NOT (COALESCE((metadata->>'is_duplicate')::boolean, false)"
+                " AND (COALESCE(metadata->>'duplicate_kind', '') = 'content_hash'"
+                f" OR COALESCE(metadata->>'original_doc_id', '') = {exclude_param}))"
             )
         sql = (
             "SELECT * FROM LIGHTRAG_DOC_STATUS "
@@ -6797,6 +6977,60 @@ class PGDocStatusStorage(DocStatusStorage):
             candidate_count=candidate_count,
             sample_doc_ids=tuple(sorted(str(r["id"]) for r in rows)),
         )
+
+    async def resolve_doc_sources_strict(
+        self, canonical_source_keys: Sequence[str]
+    ) -> dict[str, SourceResolution]:
+        """Resolve exact basenames in one query for a source check batch.
+
+        Count all primaries before DISTINCT ON keeps the first row per name.
+        LEAD supplies the second id in the same order as the single lookup,
+        so even a large conflict returns just one row and two sample ids.
+        """
+        result: dict[str, SourceResolution] = dict.fromkeys(
+            canonical_source_keys, SourceAbsent()
+        )
+        keys = [key for key in result if key and key != "unknown_source"]
+        if not keys:
+            return result
+
+        # PostgreSQL can reorder WHERE predicates on a sequential scan. Fence
+        # the requested rows before casting is_duplicate so malformed metadata
+        # on an unrelated file (or workspace) cannot fail this batch.
+        sql = f"""
+            WITH requested AS MATERIALIZED (
+                SELECT file_path, id, status, created_at, updated_at, track_id, metadata
+                FROM LIGHTRAG_DOC_STATUS
+                WHERE workspace = $1 AND file_path = ANY($2::text[])
+            )
+            SELECT DISTINCT ON (file_path) requested.*,
+                COUNT(*) OVER candidates AS candidate_count,
+                LEAD(id) OVER candidates AS second_id
+            FROM requested
+            WHERE {self._PRIMARY_PREDICATE}
+            WINDOW candidates AS (
+                PARTITION BY file_path ORDER BY created_at, id
+                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+            )
+            ORDER BY file_path, created_at, id
+        """
+        rows = await self.db.query(sql, [self.workspace, keys], multirows=True)
+        for row in rows:
+            key = row["file_path"]
+            candidate_count = int(row["candidate_count"])
+            if candidate_count == 1:
+                result[key] = SourceUnique(
+                    doc_id=str(row["id"]),
+                    doc=self._pg_scheduling_record_from_row(row, strict=True),
+                )
+            else:
+                result[key] = SourceConflict(
+                    candidate_count=candidate_count,
+                    sample_doc_ids=tuple(
+                        sorted((str(row["id"]), str(row["second_id"])))
+                    ),
+                )
+        return result
 
     async def get_by_id_strict(self, id: str) -> Union[dict[str, Any], None]:
         """Strict point read: complete-or-raise (base contract).
@@ -10610,6 +10844,7 @@ NAMESPACE_TABLE_MAP = {
     NameSpace.KV_STORE_FULL_RELATIONS: "LIGHTRAG_FULL_RELATIONS",
     NameSpace.KV_STORE_ENTITY_CHUNKS: "LIGHTRAG_ENTITY_CHUNKS",
     NameSpace.KV_STORE_RELATION_CHUNKS: "LIGHTRAG_RELATION_CHUNKS",
+    NameSpace.KV_STORE_CHUNK_KG_REFS: "LIGHTRAG_CHUNK_KG_REFS",
     NameSpace.KV_STORE_LLM_RESPONSE_CACHE: "LIGHTRAG_LLM_CACHE",
     NameSpace.KV_STORE_CONFIG: "LIGHTRAG_CONFIG",
     NameSpace.VECTOR_STORE_CHUNKS: "LIGHTRAG_VDB_CHUNKS",
@@ -10808,6 +11043,17 @@ TABLES = {
                     CONSTRAINT LIGHTRAG_RELATION_CHUNKS_PK PRIMARY KEY (workspace, id)
                     )"""
     },
+    "LIGHTRAG_CHUNK_KG_REFS": {
+        "ddl": """CREATE TABLE LIGHTRAG_CHUNK_KG_REFS (
+                    id VARCHAR(255),
+                    workspace VARCHAR(255),
+                    entity_names JSONB,
+                    relation_pairs JSONB,
+                    create_time TIMESTAMP(0) DEFAULT CURRENT_TIMESTAMP,
+                    update_time TIMESTAMP(0) DEFAULT CURRENT_TIMESTAMP,
+                    CONSTRAINT LIGHTRAG_CHUNK_KG_REFS_PK PRIMARY KEY (workspace, id)
+                    )"""
+    },
 }
 
 
@@ -10900,6 +11146,16 @@ SQL_TEMPLATES = {
                                  EXTRACT(EPOCH FROM create_time)::BIGINT as create_time,
                                  EXTRACT(EPOCH FROM update_time)::BIGINT as update_time
                                  FROM LIGHTRAG_RELATION_CHUNKS WHERE workspace=$1 AND id = ANY($2)
+                                """,
+    "get_by_id_chunk_kg_refs": """SELECT id, entity_names, relation_pairs,
+                                EXTRACT(EPOCH FROM create_time)::BIGINT as create_time,
+                                EXTRACT(EPOCH FROM update_time)::BIGINT as update_time
+                                FROM LIGHTRAG_CHUNK_KG_REFS WHERE workspace=$1 AND id=$2
+                               """,
+    "get_by_ids_chunk_kg_refs": """SELECT id, entity_names, relation_pairs,
+                                 EXTRACT(EPOCH FROM create_time)::BIGINT as create_time,
+                                 EXTRACT(EPOCH FROM update_time)::BIGINT as update_time
+                                 FROM LIGHTRAG_CHUNK_KG_REFS WHERE workspace=$1 AND id = ANY($2)
                                 """,
     "get_by_id_config": """SELECT id, value,
                                 EXTRACT(EPOCH FROM create_time)::BIGINT as create_time,
@@ -11020,6 +11276,14 @@ SQL_TEMPLATES = {
                       count=EXCLUDED.count,
                       update_time = EXCLUDED.update_time
                      """,
+    "upsert_chunk_kg_refs": """INSERT INTO LIGHTRAG_CHUNK_KG_REFS (workspace, id, entity_names,
+                      relation_pairs, create_time, update_time)
+                      VALUES ($1, $2, $3, $4, $5, $6)
+                      ON CONFLICT (workspace,id) DO UPDATE
+                      SET entity_names=EXCLUDED.entity_names,
+                      relation_pairs=EXCLUDED.relation_pairs,
+                      update_time = EXCLUDED.update_time
+                     """,
     # SQL for VectorStorage
     "upsert_chunk": """INSERT INTO {table_name} (workspace, id, tokens,
                       chunk_order_index, full_doc_id, content, content_vector, file_path,
@@ -11080,9 +11344,10 @@ SQL_TEMPLATES = {
               SELECT id,
                      content,
                      file_path,
+                     full_doc_id,
                      EXTRACT(EPOCH FROM create_time)::BIGINT AS created_at
               FROM {table_name}
-              WHERE workspace = $1
+              WHERE workspace = $1{doc_filter}
                 AND content_vector <=> $4::{vector_cast} < $2
               ORDER BY content_vector <=> $4::{vector_cast}
               LIMIT $3;

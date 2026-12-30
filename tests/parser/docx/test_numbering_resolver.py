@@ -554,6 +554,16 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             ("EnNum", 11),
             id="single-digit-by-digit",
         ),
+        # Full-width digits read as decimal, as before the format rendered.
+        pytest.param(
+            ("decimalFullWidth",),
+            (12,),
+            "（%1）",
+            "（１２）",
+            "（12）",
+            ("EnDoubleParen", 12),
+            id="single-full-width",
+        ),
         pytest.param(
             ("decimal", "koreanCounting"),
             (1, 2),
@@ -581,7 +591,8 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             ("CnChapter", 10),
             id="unit-bearing",
         ),
-        # Only shadowed placeholders change: a leading letter keeps its text.
+        # Only shadowed placeholders change: a leading letter keeps its text,
+        # because 2.10 would rank above a parent labelled b.
         pytest.param(
             ("lowerLetter", "koreanDigital"),
             (2, 10),
@@ -590,6 +601,46 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             "b.10",
             ("EnAlpha", 2),
             id="leading-token-not-shadowed",
+        ),
+        # A compound label that leads with a number shadows every
+        # placeholder in decimal: it cannot collide with its parent, and
+        # Word's 1.나 / 1.b otherwise read as the parent's own label.
+        pytest.param(
+            ("decimal", "ganada"),
+            (1, 2),
+            "%1.%2",
+            "1.나",
+            "1.2",
+            ("MultiLevelNum", None),
+            id="compound-hangul-letter-child",
+        ),
+        pytest.param(
+            ("decimal", "lowerLetter"),
+            (1, 2),
+            "%1.%2.",
+            "1.b.",
+            "1.2.",
+            ("MultiLevelNum", None),
+            id="compound-latin-letter-child",
+        ),
+        pytest.param(
+            ("koreanDigital", "lowerLetter"),
+            (1, 2),
+            "%1.%2",
+            "일.b",
+            "1.2",
+            ("MultiLevelNum", None),
+            id="compound-shadowed-number-parent",
+        ),
+        # A zero-padded parent leads with a number too: 01.b is not 01.
+        pytest.param(
+            ("decimalZero", "lowerLetter"),
+            (1, 2),
+            "%1.%2.",
+            "01.b.",
+            "1.2.",
+            ("MultiLevelNum", None),
+            id="compound-zero-padded-parent",
         ),
         # A hidden level renders empty in the shadow as in Word's label.
         pytest.param(
@@ -603,7 +654,116 @@ def test_provenance_is_none_when_nothing_renders() -> None:
         ),
         # No shadowed placeholder: no shadow at all.
         pytest.param(
-            ("decimal", "ganada"), (1, 2), "%1.%2", "1.나", None, None, id="no-shadow"
+            ("decimal", "decimal"), (1, 2), "%1.%2", "1.2", None, None, id="no-shadow"
+        ),
+        pytest.param(
+            ("decimal", "lowerLetter"),
+            (1, 2),
+            "%2.",
+            "b.",
+            None,
+            None,
+            id="single-letter",
+        ),
+        # Only placeholders that render count toward a compound: a hidden or
+        # "none" middle level leaves 1..b, and a level the abstractNum does
+        # not define leaves its placeholder as literal text.
+        pytest.param(
+            ("decimal", "hidden", "lowerLetter"),
+            (1, 1, 2),
+            "%1.%2.%3",
+            "1..b",
+            None,
+            None,
+            id="compound-hidden-middle",
+        ),
+        pytest.param(
+            ("decimal", "none", "lowerLetter"),
+            (1, 1, 2),
+            "%1.%2.%3",
+            "1..b",
+            None,
+            None,
+            id="compound-empty-middle",
+        ),
+        pytest.param(
+            ("missing", "lowerLetter"),
+            (1, 2),
+            "%1.%2",
+            "%1.b",
+            None,
+            None,
+            id="compound-undefined-level",
+        ),
+        # isLgl renders the Roman ancestor in decimal, but its own label
+        # stays I., which 1.2 would rank above.
+        pytest.param(
+            ("upperRoman", "lgl:lowerLetter"),
+            (1, 2),
+            "%1.%2",
+            "1.b",
+            None,
+            None,
+            id="compound-legal-numbering-roman-parent",
+        ),
+        # A level in between must label itself with the compound's prefix:
+        # 1.A under 1., not a. whose child 1.1.1 would rank above it.
+        pytest.param(
+            ("decimal", "upperLetter", "lowerLetter"),
+            (1, 1, 2),
+            ("%1.", "%1.%2", "%1.%2.%3"),
+            "1.A.b",
+            "1.1.2",
+            ("MultiLevelNum", None),
+            id="compound-under-compound-parent",
+        ),
+        pytest.param(
+            ("decimal", "lowerLetter", "lowerRoman"),
+            (1, 1, 2),
+            "%1.%2.%3",
+            "1.a.ii",
+            None,
+            None,
+            id="compound-under-single-letter-parent",
+        ),
+        # So must a level the template skips, in between or above, and the
+        # first level must read as a class 1.2 nests under: (1) is none.
+        pytest.param(
+            ("decimal", "lowerLetter", "lowerRoman"),
+            (1, 1, 2),
+            "%1.%3",
+            "1.ii",
+            None,
+            None,
+            id="compound-skips-parent-level",
+        ),
+        pytest.param(
+            ("upperLetter", "decimal", "lowerLetter"),
+            (1, 1, 2),
+            ("%1.", "%2.", "%2.%3"),
+            "1.b",
+            None,
+            None,
+            id="compound-skips-outer-level",
+        ),
+        pytest.param(
+            ("decimal", "lowerLetter"),
+            (1, 2),
+            ("(%1)", "%1.%2"),
+            "1.b",
+            None,
+            None,
+            id="compound-under-parenthesized-parent",
+        ),
+        # Only a dotted compound: 一、二 in decimal would read as EnNum 1.
+        pytest.param(
+            ("chineseCounting", "chineseCounting"),
+            (1, 2),
+            "%1、%2",
+            "一、二",
+            None,
+            None,
+            id="compound-not-dotted",
         ),
         # A dotted Hangul letter label reads as lowerLetter.
         pytest.param(
@@ -615,9 +775,35 @@ def test_provenance_is_none_when_nothing_renders() -> None:
             ("EnAlpha", 3),
             id="letter-dotted",
         ),
-        # Parenthesized Hangul letters would share 1)'s style key: unshadowed.
+        # Parenthesized Hangul letters read as Latin ones; series grouping
+        # keeps them apart from 1) and (1).
         pytest.param(
-            ("decimal", "ganada"), (1, 1), "%2)", "가)", None, None, id="letter-paren"
+            ("decimal", "ganada"),
+            (1, 1),
+            "%2)",
+            "가)",
+            "a)",
+            ("EnSingleParen", 1),
+            id="letter-paren",
+        ),
+        pytest.param(
+            ("decimal", "chosung"),
+            (1, 2),
+            "(%2)",
+            "(ㄴ)",
+            "(b)",
+            ("EnDoubleParen", 2),
+            id="letter-double-paren",
+        ),
+        # Any other form keeps Word's label: 가、 is no Korean outline form.
+        pytest.param(
+            ("decimal", "ganada"),
+            (1, 1),
+            "%2、",
+            "가、",
+            None,
+            None,
+            id="letter-other-form",
         ),
         # Past lowerLetter's 78 the shadow would degrade to decimal "79.".
         pytest.param(
@@ -636,29 +822,33 @@ def test_shadow_label_classifies_like_the_decimal_fallback(
 ) -> None:
     """Shadowed placeholders render Word's label for the text and the
     smart pass's rendering beside it: decimal for SHADOW_DECIMAL_FORMATS
-    across every template shape, lowerLetter for a dotted
-    SHADOW_LETTER_FORMATS label only. The carried numFmt stays the label's
-    own, as it was when these rendered decimal."""
-    hidden = fmts[0] == "hidden"
-    r = _bare_resolver(
-        {
-            0: {
-                "start": starts[0],
-                "numFmt": "decimal" if hidden else fmts[0],
-                "hidden": hidden,
-                "lvlText": "%1.",
-                "isLgl": False,
-            },
-            1: {
-                "start": starts[1],
-                "numFmt": fmts[1],
-                "lvlText": lvl_text,
-                "isLgl": False,
-            },
+    across every template shape, lowerLetter for a SHADOW_LETTER_FORMATS
+    label of the forms %N. / %N) / (%N) only, and decimal for every placeholder of a
+    compound label that leads with a numbered level and has any non-decimal
+    one. The carried numFmt stays the label's own, as it was when these
+    rendered decimal. A "lgl:" prefix marks the level as w:isLgl; a tuple
+    of templates gives every level's own, where the default is "%N."."""
+    last = len(fmts) - 1
+    if isinstance(lvl_text, str):
+        lvl_text = (*(f"%{i + 1}." for i in range(last)), lvl_text)
+    lgl = [fmt.startswith("lgl:") for fmt in fmts]
+    fmts = [fmt.removeprefix("lgl:") for fmt in fmts]
+    levels = {
+        i: {
+            "start": start,
+            "numFmt": "decimal" if fmt == "hidden" else fmt,
+            "hidden": fmt == "hidden",
+            "lvlText": lvl_text[i],
+            "isLgl": lgl[i],
         }
-    )
-    r.get_label(_para(num_id="100", ilvl=0))
-    assert r.get_label(_para(num_id="100", ilvl=1)) == label
+        for i, (fmt, start) in enumerate(zip(fmts, starts))
+        if fmt != "missing"
+    }
+    r = _bare_resolver(levels)
+    for i in range(last):
+        if i in levels:
+            r.get_label(_para(num_id="100", ilvl=i))
+    assert r.get_label(_para(num_id="100", ilvl=last)) == label
     assert r.last_shadow_label == shadow
     if shadow is None:
         return
@@ -685,6 +875,196 @@ def test_letter_shadow_source_names_the_shadowed_list_level() -> None:
 
     assert sources == [("10", 0), ("10", 1), ("10", 0), None]
     assert r.last_letter_shadow_source is None
+
+
+def test_compound_shadow_reports_list_level_and_plain_shadow() -> None:
+    """Every numbered paragraph names its own list level, also when its
+    label renders empty (a hidden level, numFmt none); a compound shadow is
+    flagged and carries the shadow the label has without it, which is what
+    the caller falls back to. A label whose plain shadow is already all
+    decimal (일.일) is no compound. A paragraph with no label resets all
+    three. A numId that continues another's counters numbers in that one's
+    list; after a break (a table) a numId of the same abstractNum starts a
+    list of its own."""
+    levels = {
+        0: {"start": 1, "numFmt": "koreanDigital", "lvlText": "%1.", "isLgl": False},
+        1: {"start": 1, "numFmt": "ganada", "lvlText": "%1.%2", "isLgl": False},
+        2: {"start": 1, "numFmt": "decimal", "lvlText": "%1.%2.%3", "isLgl": False},
+    }
+    r = _bare_resolver(levels)
+    seen = []
+    for ilvl in (0, 1, 2):
+        label = r.get_label(_para(num_id="100", ilvl=ilvl))
+        seen.append(
+            (
+                label,
+                r.last_list_level,
+                r.last_shadow_label,
+                r.last_shadow_is_compound,
+                r.last_plain_shadow_label,
+            )
+        )
+    r.get_label(_para())
+
+    assert seen == [
+        ("일.", ("100", 0), "1.", False, None),
+        ("일.가", ("100", 1), "1.1", True, "1.가"),
+        ("일.가.1", ("100", 2), "1.1.1", True, "1.가.1"),
+    ]
+    assert (
+        r.last_list_level,
+        r.last_shadow_is_compound,
+        r.last_plain_shadow_label,
+    ) == (None, False, None)
+
+    counting = _bare_resolver(
+        {
+            0: {
+                "start": 1,
+                "numFmt": "koreanDigital",
+                "lvlText": "%1.",
+                "isLgl": False,
+            },
+            1: {
+                "start": 1,
+                "numFmt": "koreanDigital",
+                "lvlText": "%1.%2",
+                "isLgl": False,
+            },
+        }
+    )
+    counting.get_label(_para(num_id="100", ilvl=0))
+    assert (
+        counting.get_label(_para(num_id="100", ilvl=1)),
+        counting.last_shadow_label,
+        counting.last_shadow_is_compound,
+        counting.last_plain_shadow_label,
+    ) == ("일.일", "1.1", False, None)
+
+    r.num_to_abstract.update({"200": "10", "300": "10"})
+    r.reset_tracking_state()
+    lists = []
+    for num_id in ("200", "300"):  # 300 continues 200
+        r.get_label(_para(num_id=num_id, ilvl=0))
+        lists.append(r.last_list_level)
+    r.reset_tracking_state()
+    r.get_label(_para(num_id="100", ilvl=0))
+    lists.append(r.last_list_level)
+    assert lists == [("200", 0), ("200", 0), ("100", 0)]
+
+    blank = _bare_resolver(
+        {
+            0: {
+                "start": 1,
+                "numFmt": "decimal",
+                "lvlText": "%1.",
+                "isLgl": False,
+                "hidden": True,
+            },
+            1: {"start": 1, "numFmt": "none", "lvlText": "", "isLgl": False},
+        }
+    )
+    assert [
+        (blank.get_label(_para(num_id="100", ilvl=ilvl)), blank.last_list_level)
+        for ilvl in (0, 1)
+    ] == [("", ("100", 0)), ("", ("100", 1))]
+
+
+# Every case below was rendered by Word from a probe document (one
+# abstractNum per case, numIds "100" and "200" here).
+@pytest.mark.parametrize(
+    ("steps", "overrides", "expected", "last_list"),
+    [
+        pytest.param(
+            [("100", 0), ("100", 0), ("200", 0), ("200", 0)],
+            {0: 1},
+            ["1", "2", "1", "2"],
+            ("200", 0),
+            id="merged-restart-at-level-0",
+        ),
+        pytest.param(
+            [("100", 0), ("200", 0), ("100", 0), ("200", 0)],
+            {0: 1},
+            ["1", "1", "2", "3"],
+            None,
+            id="reentry-does-not-restart-again",
+        ),
+        pytest.param(
+            [("200", 0), ("200", 1), ("200", 1)],
+            {1: 5},
+            ["1", "1.1", "1.2"],
+            None,
+            id="deeper-override-without-level-0-is-ignored",
+        ),
+        pytest.param(
+            [("100", 0), ("100", 1), ("200", 1), ("200", 0)],
+            {0: 5},
+            ["1", "1.1", "1.2", "5"],
+            ("200", 0),
+            id="merged-restart-waits-for-overridden-level",
+        ),
+        pytest.param(
+            [("200", 1), ("200", 0), ("200", 1)],
+            {0: 5},
+            ["1.1", "5", "5.1"],
+            None,
+            id="skipped-parent-takes-abstract-start-before-restart",
+        ),
+        pytest.param(
+            [("100", 0), ("100", 1), ("200", 1), ("200", 0), ("200", 1)],
+            {0: 5, 1: 7},
+            ["1", "1.1", "1.7", "2", "2.7"],
+            None,
+            id="merged-restart-at-level-1-keeps-level-0-counting",
+        ),
+        pytest.param(
+            [("200", 0), ("200", 1), ("200", 0), ("200", 1)],
+            {0: 5, 1: 7},
+            ["5", "5.7", "6", "6.7"],
+            None,
+            id="overrides-are-start-values-after-restart",
+        ),
+        pytest.param(
+            [("200", 1), ("200", 1), ("200", 0)],
+            {0: 5, 1: 7},
+            ["1.7", "1.8", "6"],
+            None,
+            id="parent-skipped-by-restart-shows-abstract-start",
+        ),
+        pytest.param(
+            [("200", 0), ("200", 2), ("200", 1)],
+            {0: 5, 1: 7},
+            ["5", "5.7.1", "5.8"],
+            None,
+            id="parent-skipped-after-restart-takes-override",
+        ),
+    ],
+)
+def test_start_override_matches_word(steps, overrides, expected, last_list) -> None:
+    """numId "200" (abstractNum "10", like "100") carries the w:startOverride
+    values; the docstring of get_label states the rules these pin."""
+    r = _bare_resolver(dict(_LEVELS))
+    r.num_to_abstract["200"] = "10"
+    r.start_overrides = {"200": overrides}
+    labels = [r.get_label(_para(num_id=n, ilvl=lvl)) for n, lvl in steps]
+    assert labels == expected
+    if last_list is not None:
+        assert r.last_list_level == last_list
+
+
+def test_restart_drops_shown_parent_copied_from_merged_numid() -> None:
+    """A parent shown at its abstract start under numId "200" travels with the
+    merged counters, but the next numId's own restart re-initialises that
+    level from its override, so the copied display value must not survive it
+    (w:lvlRestart 0 keeps the level-0 item from resetting level 1 first)."""
+    levels = {k: dict(v) for k, v in _LEVELS.items()}
+    levels[1]["restartAfter"] = 0
+    r = _bare_resolver(levels)
+    r.num_to_abstract.update({"200": "10", "300": "10"})
+    r.start_overrides = {"200": {0: 5, 1: 7, 2: 9}, "300": {0: 6, 1: 7}}
+    steps = [("200", 2), ("300", 0), ("300", 2)]
+    labels = [r.get_label(_para(num_id=n, ilvl=lvl)) for n, lvl in steps]
+    assert labels == ["1.1.9", "6", "6.7.1"]
 
 
 # The counting families all render 一/二/十/十一/… — [MS-DOCX] gives
@@ -785,6 +1165,18 @@ _COUNTING_FORMATS = (
             (87, "여든일곱"),
             (98, "아흔여덟"),
         )
+    ]
+    # The other decimal spellings rendered as plain decimal and were reported
+    # as unsupported: Word's 01, 02 list (decimalZero) and the full-width
+    # digits of Japanese and Chinese templates. They render 0 too.
+    + [
+        ("decimalZero", 0, "00"),
+        ("decimalZero", 9, "09"),
+        ("decimalZero", 10, "10"),
+        ("decimalFullWidth", 0, "０"),
+        ("decimalFullWidth", 123, "１２３"),
+        ("decimalFullWidth2", 10, "１０"),
+        ("decimalHalfWidth", 10, "10"),
     ],
 )
 def test_cjk_formats_render_in_domain_without_diagnostics(
@@ -928,10 +1320,18 @@ def test_formats_without_a_domain_render_zero_and_stay_unrecorded(
     assert r._warnings == {}
 
 
-def test_only_decimal_bullet_none_are_outside_the_positive_domain() -> None:
+def test_only_the_decimal_family_bullet_none_are_outside_the_positive_domain() -> None:
     """POSITIVE_DOMAIN_FORMATS is derived by exclusion; a converter added to the
     exclusion must be one that genuinely renders 0, so the list is pinned."""
     excluded = set(NumberingResolver.FORMAT_CONVERTERS) - set(
         NumberingResolver.POSITIVE_DOMAIN_FORMATS
     )
-    assert excluded == {"decimal", "bullet", "none"}
+    assert excluded == {
+        "decimal",
+        "decimalZero",
+        "decimalFullWidth",
+        "decimalFullWidth2",
+        "decimalHalfWidth",
+        "bullet",
+        "none",
+    }

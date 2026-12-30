@@ -18,7 +18,7 @@ import sys
 import time
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, ClassVar, Sequence, Union, final
+from typing import Any, AsyncIterator, ClassVar, Collection, Sequence, Union, final
 import numpy as np
 import configparser
 
@@ -44,6 +44,7 @@ from ..base import (
     SourceUnique,
 )
 from ..exceptions import (
+    QueryDocFilterError,
     ReferencesIntactFlushError,
     SourceConflictRepairCASError,
     StorageCapabilityError,
@@ -556,6 +557,46 @@ def _read_vector_dimension(mapping: dict, index_name: str) -> int | None:
         return None
 
 
+# OpenSearch's default index.max_terms_count: the most ids one ``terms`` query
+# accepts when the index does not set its own.
+_DEFAULT_MAX_TERMS_COUNT = 65536
+
+
+def _doc_filter_path(spec: Any) -> tuple[str | None, int | None]:
+    """Where a ``terms`` filter on ``full_doc_id`` matches exactly, given the
+    field's mapping, and that path's ``ignore_above`` (``None``: no limit).
+
+    ``(None, None)`` when no path can filter: the field is unmapped, or
+    mapped as neither ``keyword`` nor ``text`` with a ``keyword`` sub-field.
+    The wrong path fails silently -- ``terms`` on a ``text`` field, or on
+    ``.keyword`` of a field mapped ``keyword``, matches nothing and raises
+    nothing -- so the path must come from the index's own mapping.
+    """
+    if not isinstance(spec, dict):
+        return None, None
+    if spec.get("type") == "keyword":
+        path, keyword = "full_doc_id", spec
+    else:
+        keyword = (spec.get("fields") or {}).get("keyword")
+        if not (
+            spec.get("type") == "text"
+            and isinstance(keyword, dict)
+            and keyword.get("type") == "keyword"
+        ):
+            return None, None
+        path = "full_doc_id.keyword"
+    limit = keyword.get("ignore_above")
+    try:
+        return path, int(limit) if limit is not None else None
+    except (TypeError, ValueError):
+        return path, None
+
+
+def _utf16_length(value: str) -> int:
+    """Length as ``ignore_above`` counts it: Java chars (UTF-16 code units)."""
+    return len(value.encode("utf-16-le")) // 2
+
+
 def _workspace_collision_error(
     index_name: str,
     stored: dict[str, str | None],
@@ -710,6 +751,15 @@ def _canonical_edge_id(source_node_id: str, target_node_id: str) -> str:
     read-then-write and no lock needed. The canonical id is always one of the
     two directed ids ``hash("src-tgt")``/``hash("tgt-src")``, so the
     bidirectional ``mget`` in ``has_edge``/``get_edge`` keeps finding it.
+
+    Known limitation: the endpoints are joined with an unescaped ``-``, so two
+    different edges whose names join to the same string, such as
+    ``("A", "B-C")`` and ``("A-B", "C")``, share one document. The later write
+    replaces the earlier edge, reading either pair returns the surviving
+    document, and removing either pair removes it. The lost edge cannot be
+    recovered from this index: rename one of the entities, then create the edge
+    again. Fixing the id means rewriting every stored edge document, which this
+    rare case does not justify.
     """
     lo, hi = sorted((source_node_id, target_node_id))
     return compute_mdhash_id(f"{lo}-{hi}", prefix="edge-")
@@ -1234,10 +1284,16 @@ class OpenSearchKVStorage(BaseKVStorage):
     async def _create_index_if_not_exists(self):
         try:
             if not await self.client.indices.exists(index=self._index_name):
-                # Use dynamic mapping so any namespace schema works
+                # Use dynamic mapping so any namespace schema works, but
+                # without date detection: with it, an entity named
+                # "2024-01-15" in the first row to set `entity_names`
+                # (full_entities, chunk_kg_refs) typed the field as a date, so
+                # that row, or every later row with an ordinary name, failed
+                # with a permanent 400. No KV reader queries a field as a date.
                 body = {
                     "mappings": {
                         "dynamic": True,
+                        "date_detection": False,
                         "_meta": _workspace_index_meta(
                             self.workspace, self.final_namespace
                         ),
@@ -1266,6 +1322,7 @@ class OpenSearchKVStorage(BaseKVStorage):
                     self.final_namespace,
                 )
                 await _verify_mirrored_id_mapping(self.client, self._index_name)
+                await self._disable_date_detection()
         except RequestError as e:
             if "resource_already_exists_exception" not in str(e):
                 raise
@@ -1280,6 +1337,36 @@ class OpenSearchKVStorage(BaseKVStorage):
         await _claim_index_for_workspace(
             self.client, self._index_name, self.workspace, self.final_namespace
         )
+
+    async def _disable_date_detection(self) -> None:
+        """Turn date detection off on a KV index created by an older release.
+
+        ``date_detection`` is updatable in place and the update keeps
+        ``_meta``, so this protects every field the index has not mapped yet.
+        A field already typed ``date`` keeps its type: recover it by
+        reindexing the rows through an index created by this release, never by
+        clearing the namespace (in ``full_entities`` / ``full_relations`` that
+        drops the purge anchors). A failed update only logs a warning.
+        """
+        try:
+            mapping = await self.client.indices.get_mapping(index=self._index_name)
+        except OpenSearchException:
+            return
+        mappings = mapping.get(self._index_name, {}).get("mappings", {})
+        if mappings.get("date_detection") is False:
+            return
+        try:
+            await self.client.indices.put_mapping(
+                index=self._index_name, body={"date_detection": False}
+            )
+            logger.info(
+                f"[{self.workspace}] Disabled date detection on {self._index_name}"
+            )
+        except OpenSearchException as e:
+            logger.warning(
+                f"[{self.workspace}] Failed to disable date detection on "
+                f"{self._index_name}: {e}"
+            )
 
     async def finalize(self):
         """Flush pending writes and release the OpenSearch client connection.
@@ -2304,11 +2391,11 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
     # source-conflict listing/repair APIs — never materialize the whole set.
     _CONFLICT_SAMPLE_CAP: ClassVar[int] = 32
 
-    # How many of the earliest content_hash holders one dedup lookup may read
-    # while skipping duplicate markers that point at the excluded document (see
-    # ``get_doc_by_content_hash``). Every hit past the first is a pointer row, so
-    # this bounds a pathological chain rather than a normal lookup.
-    _CONTENT_HASH_POINTER_WINDOW: ClassVar[int] = 8
+    # ``get_doc_by_content_hash`` with an excluded id: how many of the earliest
+    # holders the first live search reads, and the page size of the
+    # point-in-time scan that follows when all of them are skipped rows.
+    _CONTENT_HASH_PROBE_SIZE: ClassVar[int] = 8
+    _CONTENT_HASH_PAGE_SIZE: ClassVar[int] = 256
 
     # Fields the lightweight scheduling projection needs from ``_source`` —
     # never ``chunks_list`` (see ``get_docs_by_ids``).
@@ -2822,7 +2909,13 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             )
 
     async def get_status_counts(self) -> dict[str, int]:
-        """Get document counts grouped by status."""
+        """Get document counts grouped by status.
+
+        A missing index is a legitimately empty result (``{}``). Any other
+        search failure raises: ``{}`` would read as "no documents" to every
+        caller (the status-count routes, ``/metrics``), as it does on the
+        other backends, which raise too.
+        """
         if not self._index_ready:
             return {}
         try:
@@ -2840,7 +2933,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 self._mark_index_missing()
                 return {}
             logger.error(f"[{self.workspace}] Error getting status counts: {e}")
-            return {}
+            raise
 
     async def _search_all_docs(
         self, query: dict, strict: bool = False
@@ -2951,9 +3044,12 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         )
         page = max(1, page)
         page_size = max(10, min(200, page_size))
+        # Sorting on ``_id`` fails once ``indices.id_field_data.enabled`` is off
+        # (and the result here would be an empty page); every row carries the
+        # id in the ``__mirrored_id`` keyword, which is unique and sortable.
         if sort_field == "id":
-            sort_field = "_id"
-        if sort_field not in ("created_at", "updated_at", "_id", "file_path"):
+            sort_field = "__mirrored_id"
+        if sort_field not in ("created_at", "updated_at", "__mirrored_id", "file_path"):
             sort_field = "updated_at"
         sort_order = "asc" if sort_direction.lower() == "asc" else "desc"
 
@@ -2974,9 +3070,9 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             if total_count == 0 or skip_count >= total_count:
                 return [], total_count
 
-            sort_clause = [{sort_field: {"order": sort_order}}] + _pit_sort_with_field(
-                "__mirrored_id"
-            )
+            sort_clause = [{sort_field: {"order": sort_order}}]
+            if sort_field != "__mirrored_id":
+                sort_clause += _pit_sort_with_field("__mirrored_id")
 
             pit = await self.client.create_pit(
                 index=self._index_name, params={"keep_alive": "1m"}
@@ -3037,28 +3133,16 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             return [], 0
 
     async def get_all_status_counts(self) -> dict[str, int]:
-        """Get document counts for all statuses including an 'all' total."""
-        if not self._index_ready:
+        """Get document counts for all statuses including an 'all' total.
+
+        Same failure contract as :meth:`get_status_counts`: ``{}`` only for a
+        missing index, any other search failure raises.
+        """
+        counts = await self.get_status_counts()
+        if not counts and not self._index_ready:
             return {}
-        try:
-            body = {
-                "size": 0,
-                "aggs": {"status_counts": {"terms": {"field": "status", "size": 100}}},
-            }
-            response = await self.client.search(index=self._index_name, body=body)
-            counts = {}
-            total = 0
-            for bucket in response["aggregations"]["status_counts"]["buckets"]:
-                counts[bucket["key"]] = bucket["doc_count"]
-                total += bucket["doc_count"]
-            counts["all"] = total
-            return counts
-        except OpenSearchException as e:
-            if _is_missing_index_error(e):
-                self._mark_index_missing()
-                return {}
-            logger.error(f"[{self.workspace}] Error getting all status counts: {e}")
-            return {}
+        counts["all"] = sum(counts.values())
+        return counts
 
     async def get_doc_by_file_path(self, file_path: str) -> Union[dict[str, Any], None]:
         """Find a document status record by its file_path field."""
@@ -3221,24 +3305,13 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         Uses the content_hash keyword mapping created by
         ``_create_index_if_not_exists`` / ``_ensure_content_hash_mapping``.
         Empty values short-circuit so legacy rows without the field cannot
-        accidentally match via type coercion. ``exclude_doc_id`` adds a
-        ``must_not`` ids clause so the duplicate check excludes the doc being
-        processed in-query (see base contract), still served by the keyword
-        term.
-
-        Its second half — dropping a row that merely POINTS at that id
-        (``is_duplicate`` naming it as ``original_doc_id``) — is applied to
-        ``_source`` over a bounded ordered window instead of as a term query.
-        ``metadata`` is under ``dynamic: true`` with no declared mapping for
-        ``original_doc_id``, so its field type is whatever dynamic mapping made
-        it (a string becomes ``text`` plus a ``.keyword`` subfield): a term
-        query on the bare path would silently match nothing, which fails OPEN
-        exactly where the pointer must be excluded. ``_source`` carries the
-        value whatever the mapping says. The window keeps the read bounded and
-        the search intact — the first surviving hit is still the earliest holder
-        — and a window filled entirely with pointers to the same document
-        RAISES rather than reporting "no holder", since ``None`` here drives
-        destructive action.
+        accidentally match via type coercion. Read duplicate metadata from
+        ``_source``, never through a term query: its string fields are
+        dynamically mapped (``text`` plus ``.keyword``), so a term on the bare
+        path can match nothing and fail open. Page through matching hits in a
+        single point-in-time view if the initial probe contains only markers
+        and cannot establish absence
+        (``docs/design/ContentHashHolderSelection.md``).
 
         Fail-closed, three-state (the distinction the dedup callers need):
         a match → the row; a completed query with no hits → ``None`` (CONFIRMED
@@ -3260,6 +3333,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 f"not ready; cannot confirm whether content_hash "
                 f"'{content_hash}' has another holder"
             )
+        pit_id = None
         try:
             if exclude_doc_id is not None:
                 query: dict[str, Any] = {
@@ -3276,29 +3350,45 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                     {"created_at": {"order": "asc", "missing": "_first"}},
                     {"__mirrored_id": {"order": "asc"}},
                 ],
-                # One hit is enough unless pointer rows have to be skipped; the
-                # window is only wider when there is an id to point AT.
-                "size": (
-                    self._CONTENT_HASH_POINTER_WINDOW
-                    if exclude_doc_id is not None
-                    else 1
-                ),
+                "size": self._CONTENT_HASH_PROBE_SIZE
+                if exclude_doc_id is not None
+                else 1,
             }
-            response = await self.client.search(index=self._index_name, body=body)
-            hits = response["hits"]["hits"]
-            if not hits:
-                return None
-            for hit in hits:
-                doc = hit["_source"]
-                if self._row_points_at_as_duplicate(doc, exclude_doc_id):
-                    continue
-                return hit["_id"], doc
-            raise StorageControlPlaneError(
-                f"[{self.workspace}] every one of the {len(hits)} earliest "
-                f"holders of content_hash '{content_hash}' is a duplicate marker "
-                f"pointing at {exclude_doc_id}; cannot confirm whether a further "
-                f"holder exists beyond the bounded window"
-            )
+            while True:
+                response = await self.client.search(
+                    index=None if pit_id else self._index_name,
+                    body=body,
+                    allow_partial_search_results=False,
+                )
+                if pit_id:
+                    pit_id = response.get("pit_id", pit_id)
+                if response.get("timed_out"):
+                    raise StorageControlPlaneError(
+                        f"[{self.workspace}] search for content_hash "
+                        f"'{content_hash}' timed out; cannot confirm whether it "
+                        f"has another holder"
+                    )
+                hits = response["hits"]["hits"]
+                for hit in hits:
+                    if not self._skip_hash_marker(hit["_source"], exclude_doc_id):
+                        return hit["_id"], hit["_source"]
+                if len(hits) < body["size"]:
+                    return None
+                if pit_id is None:
+                    # Restart at the beginning of the snapshot. A holder may
+                    # have acquired this hash before the live probe's cursor.
+                    pit = await self.client.create_pit(
+                        index=self._index_name,
+                        params={
+                            "keep_alive": "1m",
+                            "allow_partial_pit_creation": "false",
+                        },
+                    )
+                    pit_id = pit["pit_id"]
+                    body = {**body, "size": self._CONTENT_HASH_PAGE_SIZE}
+                else:
+                    body = {**body, "search_after": hits[-1]["sort"]}
+                body["pit"] = {"id": pit_id, "keep_alive": "1m"}
         except OpenSearchException as e:
             if _is_missing_index_error(e):
                 self._mark_index_missing()
@@ -3309,6 +3399,14 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
                 ) from e
             logger.error(f"[{self.workspace}] Error getting doc by content_hash: {e}")
             raise
+        finally:
+            if pit_id:
+                try:
+                    await self.client.delete_pit(body={"pit_id": [pit_id]})
+                except OpenSearchException as e:
+                    logger.warning(
+                        f"[{self.workspace}] Could not close content hash PIT: {e}"
+                    )
 
     # ------------------------------------------------------------------
     # Memory-bounding scheduling API (Phase 1)
@@ -4069,6 +4167,9 @@ class OpenSearchGraphStorage(BaseGraphStorage):
     the OPENSEARCH_USE_PPL_GRAPHLOOKUP environment variable (any boolean spelling
     get_env_value accepts, e.g. true/false or 1/0); an unset, blank or
     unrecognized value keeps auto-detection.
+
+    Known limitation: two edges whose endpoint names join with ``-`` to the same
+    string overwrite each other; see ``_canonical_edge_id``.
     """
 
     client: AsyncOpenSearch = field(default=None)
@@ -7008,6 +7109,8 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         # invocations into a single async_bulk roundtrip.
         self._pending_vector_docs: dict[str, _PendingVectorDoc] = {}
         self._pending_vector_deletes: set[str] = set()
+        # (full_doc_id mapping, index.max_terms_count); see _doc_filter_terms.
+        self._doc_filter_cache: tuple[dict | None, int] | None = None
         # Namespace-keyed lock (multi-process safe) is initialised in
         # initialize(). All buffer reads / writes and any destructive server
         # mutation (delete_by_query, drop, finalize) are serialised through
@@ -7306,6 +7409,8 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         not build runs ``_assert_index_is_usable`` -- including the loser of the
         ``indices.create`` race, which previously validated ownership alone and
         could mark itself ready against vectors of another dimension entirely.
+        Both attach paths also add the ``full_doc_id`` keyword mapping
+        (:meth:`_ensure_doc_filter_mapping`).
         """
         lost_create_race = False
         try:
@@ -7320,6 +7425,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                 )
                 mapping = await self.client.indices.get_mapping(index=self._index_name)
                 self._assert_index_is_usable(mapping)
+                await self._ensure_doc_filter_mapping(mapping)
                 return
 
             ef_construction = int(
@@ -7358,6 +7464,14 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                         "tgt_id": {"type": "keyword"},
                         "file_path": {"type": "keyword"},
                         "created_at": {"type": "long"},
+                        # Filtered exactly by ``query(doc_ids=...)``; mapped
+                        # dynamically it would be ``text``, which ``terms``
+                        # never matches.
+                        **(
+                            {"full_doc_id": {"type": "keyword"}}
+                            if "full_doc_id" in self.meta_fields
+                            else {}
+                        ),
                     },
                     "dynamic": True,
                     # Ownership identity plus the embedding-space provenance.
@@ -7408,6 +7522,138 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             # itself ready.
             mapping = await self.client.indices.get_mapping(index=self._index_name)
             self._assert_index_is_usable(mapping)
+            # As in the pre-existing-index branch: the winner may be an older
+            # version whose create body did not map full_doc_id. Without this
+            # call the field stays unmapped (doc_ids refused) until the first
+            # chunk write maps it dynamically as text, never as keyword.
+            await self._ensure_doc_filter_mapping(mapping)
+
+    async def _ensure_doc_filter_mapping(self, mapping: dict) -> None:
+        """Map ``full_doc_id`` as ``keyword`` on an existing chunk index that
+        has not mapped it yet.
+
+        The ``content_hash`` pattern of the doc status index: ``put_mapping``
+        adds a new field and cannot change one, so an index whose rows already
+        mapped it dynamically (``text`` plus ``.keyword``) keeps that, and
+        :meth:`query` filters on ``.keyword``. A failed put is logged, not
+        raised: unfiltered queries do not need the field, and a filtered one
+        refuses while it is unmapped.
+        """
+        if "full_doc_id" not in self.meta_fields:
+            return
+        props = (
+            mapping.get(self._index_name, {}).get("mappings", {}).get("properties", {})
+        )
+        if "full_doc_id" in props:
+            return
+        try:
+            await self.client.indices.put_mapping(
+                index=self._index_name,
+                body={"properties": {"full_doc_id": {"type": "keyword"}}},
+            )
+            logger.info(
+                f"[{self.workspace}] Added full_doc_id keyword mapping to {self._index_name}"
+            )
+        except OpenSearchException as e:
+            logger.warning(
+                f"[{self.workspace}] Failed to add full_doc_id mapping to "
+                f"{self._index_name}: {e}"
+            )
+
+    async def _read_doc_filter_spec(self) -> tuple[dict | None, int]:
+        """``full_doc_id``'s mapping and ``index.max_terms_count``: one request."""
+        name = self._index_name
+        response = await self.client.indices.get(
+            index=name,
+            include_defaults=True,
+            filter_path=(
+                "*.mappings.properties.full_doc_id,"
+                "*.settings.index.max_terms_count,"
+                "*.defaults.index.max_terms_count"
+            ),
+        )
+        entry = response.get(name) or next(iter(response.values()), {})
+        spec = entry.get("mappings", {}).get("properties", {}).get("full_doc_id")
+        max_terms = _DEFAULT_MAX_TERMS_COUNT
+        for source in ("settings", "defaults"):
+            value = entry.get(source, {}).get("index", {}).get("max_terms_count")
+            if value is not None:
+                max_terms = int(value)
+                break
+        return spec, max_terms
+
+    def _doc_filter_or_refusal(
+        self, spec: dict | None, max_terms: int, allowed: list[str]
+    ) -> tuple[dict | None, str | None]:
+        """The ``terms`` filter for ``allowed``, or why this index refuses it."""
+        name = self._index_name
+        path, max_length = _doc_filter_path(spec)
+        if spec is None:
+            # Unmapped: adding the field at startup failed (for example, a
+            # denied mapping write). The addition is retried at every start.
+            return None, (
+                f"{type(self).__name__} index '{name}' does not map full_doc_id; "
+                f"adding it at startup failed (see the server log). Allow the "
+                f"mapping update and restart the server"
+            )
+        if path is None:
+            return None, (
+                f"{type(self).__name__} index '{name}' maps full_doc_id as "
+                f"{spec}; only a keyword field, or a text field with a keyword "
+                f"sub-field, can be filtered exactly. Recreate the index "
+                f"(lightrag-rebuild-vdb) to map it as keyword"
+            )
+        if len(allowed) > max_terms:
+            return None, (
+                f"doc_ids selects {len(allowed)} documents; index '{name}' accepts "
+                f"at most {max_terms} in one filter (index.max_terms_count)"
+            )
+        if max_length is not None:
+            too_long = [d for d in allowed if _utf16_length(d) > max_length]
+            if too_long:
+                return None, (
+                    f"doc_ids holds ids longer than {max_length} characters, which "
+                    f"index '{name}' does not index on {path} (ignore_above): "
+                    f"{too_long[:3]}"
+                )
+        return {"terms": {path: allowed}}, None
+
+    async def _doc_filter_terms(
+        self, allowed: list[str], *, refresh: bool = False
+    ) -> dict:
+        """The ``terms`` filter selecting ``allowed`` on this index.
+
+        The field's mapping and ``index.max_terms_count`` are read once and
+        cached. A cache can go stale: ``drop()`` -- also from a peer worker --
+        recreates the index with a ``keyword`` mapping, and a ``.keyword``
+        path cached before that matches nothing, without an error. So the
+        cache is re-read before any refusal, and ``query()`` re-reads it
+        (``refresh``) after a filtered search that found nothing, which is
+        all a stale path can produce from LightRAG's own changes (every index
+        it creates maps the field as ``keyword``). Not detected: an index
+        recreated outside LightRAG with ``full_doc_id`` as plain text while a
+        ``keyword`` path is cached, where an id that is a whole word of
+        another id also matches that one.
+
+        Raises ``QueryDocFilterError`` when no path can filter, when
+        ``allowed`` exceeds ``index.max_terms_count``, or when an id is longer
+        than the path's ``ignore_above`` (that id is not indexed, so its rows
+        could never match). Lets a transport error out.
+        """
+        fresh = refresh or self._doc_filter_cache is None
+        if fresh:
+            self._doc_filter_cache = await self._read_doc_filter_spec()
+        doc_filter, refusal = self._doc_filter_or_refusal(
+            *self._doc_filter_cache, allowed
+        )
+        if refusal is not None and not fresh:
+            self._doc_filter_cache = await self._read_doc_filter_spec()
+            doc_filter, refusal = self._doc_filter_or_refusal(
+                *self._doc_filter_cache, allowed
+            )
+        if refusal is not None:
+            raise QueryDocFilterError(refusal)
+        return doc_filter
 
     async def finalize(self):
         """Flush pending writes and release the OpenSearch client connection.
@@ -7677,8 +7923,18 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     f"(non-retryable). Sample: {sample_text}"
                 )
 
+    def doc_filter_unavailable(self) -> str | None:
+        # Whether the index can filter this selection is decided in query()
+        # from the cached mapping (_doc_filter_terms).
+        return self._chunk_doc_filter_unavailable()
+
     async def query(
-        self, query: str, top_k: int, query_embedding: list[float] = None
+        self,
+        query: str,
+        top_k: int,
+        query_embedding: list[float] = None,
+        *,
+        doc_ids: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """k-NN similarity search with cosine score conversion for lucene engine.
 
@@ -7689,9 +7945,24 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
         re-check that cannot reach the cluster raises rather than letting the
         stale mark answer for it.
         """
+        allowed = self._doc_filter_ids(doc_ids)
+        if allowed == []:
+            return []
         await self._recheck_index_presence()
         if not self._index_ready:
             return []
+        doc_filter = None
+        if allowed is not None:
+            # Before the embedding: a selection the index cannot filter is
+            # refused without paying for one.
+            try:
+                doc_filter = await self._doc_filter_terms(allowed)
+            except OpenSearchException as e:
+                if _is_missing_index_error(e):
+                    self._mark_index_missing()
+                    return []
+                logger.error(f"[{self.workspace}] Error reading the index mapping: {e}")
+                raise
         if query_embedding is not None:
             query_vector = (
                 query_embedding.tolist()
@@ -7704,16 +7975,34 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             )
             query_vector = embedding[0].tolist()
 
+        knn: dict[str, Any] = {"vector": query_vector, "k": top_k}
         search_body = {
             "size": top_k,
-            "query": {"knn": {"vector": {"vector": query_vector, "k": top_k}}},
+            "query": {"knn": {"vector": knn}},
             "_source": {"excludes": ["vector"]},
         }
+        if doc_filter is not None:
+            # Efficient k-NN filtering: applied inside the search, not to the
+            # global top k afterwards.
+            knn["filter"] = doc_filter
         try:
             response = await self.client.search(
                 index=self._index_name, body=search_body
             )
             hits = response["hits"]["hits"]
+            if not hits and doc_filter is not None:
+                # All a cached path made stale by a peer's drop() can return:
+                # read the mapping again, and search again if the path moved.
+                fresh_filter = await self._doc_filter_terms(allowed, refresh=True)
+                if fresh_filter != doc_filter:
+                    search_body = {
+                        **search_body,
+                        "query": {"knn": {"vector": {**knn, "filter": fresh_filter}}},
+                    }
+                    response = await self.client.search(
+                        index=self._index_name, body=search_body
+                    )
+                    hits = response["hits"]["hits"]
             results = []
             cosine_similarities = []
             for hit in hits:
@@ -7746,6 +8035,11 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
             if _is_missing_index_error(e):
                 self._mark_index_missing()
                 return []
+            if doc_filter is not None and "index.max_terms_count" in str(e):
+                # The limit was lowered after it was cached: read it again,
+                # which raises the refusal (QueryDocFilterError) it now calls
+                # for, rather than letting a transport error stand for it.
+                await self._doc_filter_terms(allowed, refresh=True)
             # Matches the raise-on-unexpected-error convention every other
             # vector backend's query() follows (Postgres/Milvus/Qdrant/Mongo):
             # a transport error is not "no results," which the LLM would
@@ -8053,7 +8347,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     if pending.vector is None:
                         docs_to_embed.append((doc_id, pending))
                     else:
-                        result[doc_id] = pending.vector
+                        result[doc_id] = pending.vector.copy()
                     continue
                 remaining.append(doc_id)
             index_ready = self._index_ready
@@ -8088,7 +8382,7 @@ class OpenSearchVectorDBStorage(BaseVectorStorage):
                     zip(docs_to_embed, embeddings), start=1
                 ):
                     pending_doc.vector = embedding.tolist()
-                    result[doc_id] = pending_doc.vector
+                    result[doc_id] = pending_doc.vector.copy()
                     await _cooperative_yield(i)
 
         if not remaining:

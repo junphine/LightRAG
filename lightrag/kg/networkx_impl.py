@@ -1146,7 +1146,8 @@ class NetworkXStorage(BaseGraphStorage):
             List of matching labels sorted by relevance
         """
         graph = await self._get_graph()
-        query_lower = query.lower().strip()
+        query = query.strip()
+        query_lower = query.lower()
 
         if not query_lower:
             return []
@@ -1162,9 +1163,10 @@ class NetworkXStorage(BaseGraphStorage):
                 continue
 
             # Calculate relevance score
-            # Exact match gets highest score
+            # Node IDs are case-sensitive. Keep the requested node ahead of
+            # other spellings when the result limit cuts through a tie.
             if node_lower == query_lower:
-                score = 1000
+                score = 1001 if node_str == query else 1000
             # Prefix match gets high score
             elif node_lower.startswith(query_lower):
                 score = 500
@@ -1262,8 +1264,9 @@ class NetworkXStorage(BaseGraphStorage):
             # Store (node, depth, degree) in the queue
             queue = deque([(node_label, 0, graph.degree(node_label))])
 
-            # Flag to track if there are unexplored neighbors due to depth limit
-            has_unexplored_neighbors = False
+            # Nodes reached at max_depth; their neighbors are checked after the
+            # BFS, once every node at that depth has had its turn to be visited.
+            depth_frontier = []
             has_unprocessed_level_nodes = False
 
             # Modified breadth-first search with degree-based prioritization
@@ -1305,13 +1308,7 @@ class NetworkXStorage(BaseGraphStorage):
                                 neighbor_degree = graph.degree(neighbor)
                                 queue.append((neighbor, depth + 1, neighbor_degree))
                         else:
-                            # Check if there are unexplored neighbors (skipped due to depth limit)
-                            neighbors = list(graph.neighbors(current_node))
-                            unvisited_neighbors = [
-                                n for n in neighbors if n not in visited
-                            ]
-                            if unvisited_neighbors:
-                                has_unexplored_neighbors = True
+                            depth_frontier.append(current_node)
 
                     # Check if we've reached max_nodes
                     if len(bfs_nodes) >= max_nodes:
@@ -1321,6 +1318,15 @@ class NetworkXStorage(BaseGraphStorage):
                         ):
                             has_unprocessed_level_nodes = True
                         break
+
+            # A neighbor of a max_depth node was skipped only if it is still
+            # unvisited now. Checking during the BFS flagged a sibling at the
+            # same depth that the same level then visited.
+            has_unexplored_neighbors = any(
+                n not in visited
+                for node in depth_frontier
+                for n in graph.neighbors(node)
+            )
 
             # Check if graph is truncated - either due to max_nodes limit or depth limit
             has_unvisited_in_queue = any(n not in visited for n, _, _ in queue)
@@ -1371,11 +1377,14 @@ class NetworkXStorage(BaseGraphStorage):
         # Add edges to result
         for edge in subgraph.edges():
             source, target = edge
-            # Esure unique edge_id for undirect graph
+            # One orientation per undirected edge
             if str(source) > str(target):
                 source, target = target, source
+            # The id is for display: names may contain "-", so distinct pairs can
+            # share one. Only the endpoint pair identifies an edge.
             edge_id = f"{source}-{target}"
-            if edge_id in seen_edges:
+            edge_key = (str(source), str(target))
+            if edge_key in seen_edges:
                 continue
 
             edge_data = dict(subgraph.edges[edge])
@@ -1390,7 +1399,7 @@ class NetworkXStorage(BaseGraphStorage):
                     properties=edge_data,
                 )
             )
-            seen_edges.add(edge_id)
+            seen_edges.add(edge_key)
 
         logger.info(
             f"[{self.workspace}] Subgraph query successful | Node count: {len(result.nodes)} | Edge count: {len(result.edges)}"

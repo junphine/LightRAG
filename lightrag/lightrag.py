@@ -153,7 +153,11 @@ from lightrag.base import (
     QueryResult,
 )
 from lightrag.namespace import NameSpace
-from lightrag.query_validation import validate_query_not_empty, validate_rag_query
+from lightrag.query_validation import (
+    validate_query_not_empty,
+    validate_query_top_k,
+    validate_rag_query,
+)
 from lightrag.chunker import chunking_by_token_size
 from lightrag.operate import (
     KGRebuildReport,
@@ -166,6 +170,7 @@ from lightrag.operate import (
     normalize_keyword_extraction_json_mode,
     normalize_kg_chunk_pick_method,
     rebuild_knowledge_from_chunks,
+    validate_query_doc_ids,
 )
 from lightrag.utils_pipeline import (
     CUSTOM_CHUNK_PATCH_METADATA_KEY,
@@ -262,7 +267,7 @@ from lightrag.utils import (
     merge_truncation_metadata,
     reject_reasoning_only_answer,
 )
-from lightrag.types import KnowledgeGraph
+from lightrag.types import DocumentGraph, KnowledgeGraph
 from dotenv import load_dotenv
 from lightrag.pipeline import _PipelineMixin
 from lightrag.kg.factory import get_storage_class
@@ -2384,6 +2389,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             embedding_func=self.embedding_func,
         )
 
+        self.chunk_kg_refs: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
+            namespace=NameSpace.KV_STORE_CHUNK_KG_REFS,
+            workspace=self.workspace,
+            embedding_func=self.embedding_func,
+        )
+
         self.chunk_entity_relation_graph: BaseGraphStorage = self.graph_storage_cls(  # type: ignore
             namespace=NameSpace.GRAPH_STORE_CHUNK_ENTITY_RELATION,
             workspace=self.workspace,
@@ -2529,6 +2540,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             ("full_relations", self.full_relations),
             ("entity_chunks", self.entity_chunks),
             ("relation_chunks", self.relation_chunks),
+            ("chunk_kg_refs", self.chunk_kg_refs),
             ("entities_vdb", self.entities_vdb),
             ("relationships_vdb", self.relationships_vdb),
             ("chunks_vdb", self.chunks_vdb),
@@ -3216,6 +3228,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 ("full_relations", self.full_relations),
                 ("entity_chunks", self.entity_chunks),
                 ("relation_chunks", self.relation_chunks),
+                ("chunk_kg_refs", self.chunk_kg_refs),
                 ("entities_vdb", self.entities_vdb),
                 ("relationships_vdb", self.relationships_vdb),
                 ("chunks_vdb", self.chunks_vdb),
@@ -3308,6 +3321,49 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
         return await self.chunk_entity_relation_graph.get_knowledge_graph(
             node_label, max_depth, max_nodes
+        )
+
+    async def aget_document_graph(self, doc_id: str) -> DocumentGraph | None:
+        """List the entities and relations one document contributed, by name.
+
+        Read-only, and a point-in-time snapshot (reads are not locked against
+        a running pipeline). Each object the document's ``full_entities`` /
+        ``full_relations`` rows name is reported once: ``exclusive_*`` (what
+        deleting the document removes), ``shared_*`` (what it keeps) or
+        ``missing_*`` (no longer in the graph). Edges the rows do not name but
+        deletion removes with an exclusive endpoint are in
+        ``removed_with_endpoint_relations``. The known gap against deletion is
+        in ``docs/LightRAG-API-Server.md``.
+
+        Returns:
+            A :class:`DocumentGraph`, or ``None`` when ``doc_id`` is unknown.
+
+        Raises:
+            DocumentGraphTooLargeError: the anchors name more objects than
+                ``DOCUMENT_GRAPH_MAX_OBJECTS`` (nothing is read from the
+                graph), or do once the edges removed with an endpoint are
+                counted too.
+        """
+        from lightrag.utils_graph import get_document_graph
+
+        return await get_document_graph(
+            doc_id=doc_id,
+            surviving_endpoint_chunks=self._surviving_endpoint_chunks,
+            doc_status_storage=self.doc_status,
+            full_entities_storage=self.full_entities,
+            full_relations_storage=self.full_relations,
+            entity_chunks_storage=self.entity_chunks,
+            relation_chunks_storage=self.relation_chunks,
+            chunk_entity_relation_graph=self.chunk_entity_relation_graph,
+        )
+
+    def get_document_graph(self, doc_id: str) -> DocumentGraph | None:
+        """Sync wrapper of :meth:`aget_document_graph`."""
+        return _run_sync(
+            lambda: self.aget_document_graph(doc_id),
+            sync_name="get_document_graph",
+            async_name="aget_document_graph",
+            owning_loop=self._owning_loop,
         )
 
     def insert(
@@ -4055,6 +4111,8 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                             llm_response_cache=self.llm_response_cache,
                             entity_chunks_storage=self.entity_chunks,
                             relation_chunks_storage=self.relation_chunks,
+                            chunk_ids=list(inserting_chunks),
+                            chunk_kg_refs_storage=self.chunk_kg_refs,
                             file_path=file_path,
                             truncation_tally=truncation_tally,
                             truncation_write_ahead=_journal_truncation_write_ahead,
@@ -5177,6 +5235,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 self.full_relations,
                 self.entity_chunks,
                 self.relation_chunks,
+                self.chunk_kg_refs,
                 self.llm_response_cache,
                 self.entities_vdb,
                 self.relationships_vdb,
@@ -5872,6 +5931,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         newline and carriage return raises ``ValueError`` and nothing is
         written. A chunk's path never reaches the graph, but the same source
         is stamped on the entities and relations taken from it.
+        A chunk whose content is empty after control characters and surrounding
+        whitespace are removed also raises ``ValueError`` before any write, and
+        so does a relationship without a ``description`` or ``keywords`` key
+        (an empty string is accepted).
         A relationship weight is bounded below by its number of distinct real
         evidence sources. Explicit weights may boost that baseline; omit the
         relationship ``source_id`` to use a fractional source-less weight.
@@ -5978,6 +6041,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                         relationship_data.get("file_path", "custom_kg"),
                         field=f"relationships[{index}].file_path",
                     )
+                    # Read only when the edge is built, after chunks, tracking
+                    # rows and nodes are written: a missing key found there
+                    # would leave those writes behind.
+                    for key in ("description", "keywords"):
+                        if key not in relationship_data:
+                            raise ValueError(
+                                f"Custom KG relationships[{index}].{key} is required"
+                            )
                     normalized_relationship_data = dict(relationship_data)
                     normalized_relationship_data["src_id"] = (
                         _normalize_custom_kg_entity_name(
@@ -6031,10 +6102,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     pipeline busy flag, so leaving the loop here would let it encode
                     concurrently with a document being chunked.
                     """
-                    for chunk_data in custom_chunks:
+                    for index, chunk_data in enumerate(custom_chunks):
                         chunk_content = strip_control_characters(
                             chunk_data["content"]
                         ).strip()
+                        if not chunk_content:
+                            raise ValueError(
+                                f"Custom KG chunks[{index}].content must contain text "
+                                "after normalization"
+                            )
                         source_id = chunk_data["source_id"]
                         file_path = normalize_document_file_path(
                             chunk_data.get("file_path", "custom_kg")
@@ -6691,7 +6767,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Args:
             query (str): The query to be executed.
             param (QueryParam): Configuration parameters for query execution.
-            system_prompt (Optional[str]): Custom prompts for fine-tuned control over the system's behavior. Defaults to None, which uses PROMPTS["rag_response"].
+            system_prompt (Optional[str]): Custom answer template for fine-tuned control over the
+                system's behavior. Defaults to None, which uses PROMPTS["rag_response"]
+                (PROMPTS["naive_rag_response"] in ``naive`` mode). The retrieved context
+                fills either ``{context_data}`` or ``{content_data}`` in every mode.
 
         Returns:
             str | AsyncIterator[str]: The same value :meth:`aquery` returns.
@@ -6731,7 +6810,10 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         Args:
             query (str): The query to be executed.
             param (QueryParam): Configuration parameters for query execution.
-            system_prompt (Optional[str]): Custom prompts for fine-tuned control over the system's behavior. Defaults to None, which uses PROMPTS["rag_response"].
+            system_prompt (Optional[str]): Custom answer template for fine-tuned control over the
+                system's behavior. Defaults to None, which uses PROMPTS["rag_response"]
+                (PROMPTS["naive_rag_response"] in ``naive`` mode). The retrieved context
+                fills either ``{context_data}`` or ``{content_data}`` in every mode.
 
         Returns:
             str | AsyncIterator[str]: The LLM response content.
@@ -6880,7 +6962,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
 
             **Common Failure Cases:**
             - Empty query string
-            - Both high-level and low-level keywords are empty
+            - A graph query has no usable keywords and, in mix mode, no vector hits
             - Query returns empty dataset
             - Missing tokenizer or system configuration errors
 
@@ -6894,6 +6976,12 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         query = validate_query_not_empty(query)
         if param.mode != "bypass":
             query = validate_rag_query(query)
+            validate_query_top_k(param.top_k, param.chunk_top_k)
+        doc_ids = (
+            None
+            if param.doc_ids is None
+            else await validate_query_doc_ids(param, self.doc_status, self.chunks_vdb)
+        )
 
         global_config = self._build_global_config()
 
@@ -6915,8 +7003,14 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             user_prompt=param.user_prompt,
             disable_user_prompt_prefix=param.disable_user_prompt_prefix,
             enable_rerank=param.enable_rerank,
+            include_retrieval_diagnostics=param.include_retrieval_diagnostics,
+            doc_ids=list(doc_ids) if doc_ids is not None else None,
         )
 
+        # Both retrieval paths return None when all evidence is lost. Keep
+        # the trace here so that it survives that exit without changing the
+        # no-result contract for callers that generate an answer.
+        diagnostics = {} if data_param.include_retrieval_diagnostics else None
         query_result = None
 
         if data_param.mode in ["local", "global", "hybrid", "mix"]:
@@ -6931,7 +7025,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 global_config,
                 hashing_kv=self.llm_response_cache,
                 system_prompt=None,
+                diagnostics=diagnostics,
                 chunks_vdb=self.chunks_vdb,
+                chunk_kg_refs=self.chunk_kg_refs,
             )
         elif data_param.mode == "naive":
             logger.debug(f"[aquery_data] Using naive_query for mode: {data_param.mode}")
@@ -6942,6 +7038,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 global_config,
                 hashing_kv=self.llm_response_cache,
                 system_prompt=None,
+                diagnostics=diagnostics,
                 text_chunks_db=self.text_chunks,
             )
         elif data_param.mode == "bypass":
@@ -6974,6 +7071,9 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                     "mode": data_param.mode,
                 },
             }
+            # Still empty if we stopped before search (e.g. no keywords).
+            if diagnostics:
+                final_data["metadata"]["retrieval_diagnostics"] = diagnostics
             logger.info("[aquery_data] Query returned no results.")
         else:
             # Extract raw_data from QueryResult
@@ -7030,6 +7130,15 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
         query = validate_query_not_empty(query)
         if param.mode != "bypass":
             query = validate_rag_query(query)
+            validate_query_top_k(param.top_k, param.chunk_top_k)
+        doc_ids = (
+            None
+            if param.doc_ids is None
+            else await validate_query_doc_ids(param, self.doc_status, self.chunks_vdb)
+        )
+        if doc_ids is not None:
+            # A copy: the caller's QueryParam keeps the ids as given.
+            param = replace(param, doc_ids=list(doc_ids))
 
         logger.debug(f"[aquery_llm] Query param: {param}")
 
@@ -7050,6 +7159,7 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 system_prompt=system_prompt,
                 chunks_vdb=self.chunks_vdb,
                 progress_callback=progress_callback,
+                chunk_kg_refs=self.chunk_kg_refs,
             )
         elif param.mode == "naive":
             query_result = await naive_query(
@@ -8192,11 +8302,17 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
             # that would say what to clean up are gone with them. See
             # docs/design/PurgeRecoveryContract.md. A failure before this point
             # leaves the chunks in place, so graph objects never reference
-            # deleted chunks.
+            # deleted chunks. The chunks' forward-index rows go with them: a
+            # row left behind by a failure here names objects already handled
+            # and is never reached (queries start from chunks), and the retry
+            # repeats this step.
             try:
                 await self.chunks_vdb.delete(chunk_ids)
                 await self.text_chunks.delete(chunk_ids)
-                await self._flush_storages([self.chunks_vdb, self.text_chunks])
+                await self.chunk_kg_refs.delete(chunk_ids)
+                await self._flush_storages(
+                    [self.chunks_vdb, self.text_chunks, self.chunk_kg_refs]
+                )
                 async with pipeline_status_lock:
                     log_message = f"[purge] {doc_id}: deleted {len(chunk_ids)} chunk(s) from storage"
                     logger.info(log_message)
@@ -10697,8 +10813,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 - excel: Microsoft Excel file with multiple sheets
                 - md: Markdown tables
                 - txt: Plain text formatted output
-                - table: Print formatted tables to console
             include_vector_data: Whether to include data from the vector database.
+
+        Raises:
+            ValueError: If the format is unsupported or a cell exceeds Excel's
+                32,767 UTF-16 code unit limit. Both checks precede opening the file.
         """
         from lightrag.utils import aexport_data as utils_aexport_data
 
@@ -10726,8 +10845,11 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
                 - excel: Microsoft Excel file with multiple sheets
                 - md: Markdown tables
                 - txt: Plain text formatted output
-                - table: Print formatted tables to console
             include_vector_data: Whether to include data from the vector database.
+
+        Raises:
+            ValueError: If the format is unsupported or a cell exceeds Excel's
+                32,767 UTF-16 code unit limit. Both checks precede opening the file.
         """
         _run_sync(
             lambda: self.aexport_data(output_path, file_format, include_vector_data),

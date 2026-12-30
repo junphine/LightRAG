@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from lightrag.llm.anthropic import InvalidResponseError, anthropic_complete_if_cache
-from lightrag.utils import TokenTracker
+from lightrag.utils import TokenTracker, is_truncated_response
 
 pytestmark = [pytest.mark.offline, pytest.mark.asyncio]
 
@@ -35,6 +35,16 @@ class _Stream:
             raise StopAsyncIteration from exc
 
 
+# What an OpenAI-style chat client (the Ollama-compatible /api/chat) forwards
+# as history: its own system prompt first, then the earlier turns. The blank
+# system turn must be dropped, not sent as an empty text block.
+_HISTORY = [
+    {"role": "system", "content": "client persona"},
+    {"role": "system", "content": "  "},
+    {"role": "user", "content": "earlier question"},
+    {"role": "assistant", "content": "earlier answer"},
+]
+
 _CACHED_SYSTEM = [
     {"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}
 ]
@@ -48,6 +58,7 @@ _CACHED_SYSTEM = [
         "cache_counts",
         "cache_system_prompt",
         "system_prompt",
+        "history",
         "expected_system",
     ),
     [
@@ -58,6 +69,7 @@ _CACHED_SYSTEM = [
             {"cached_prompt_tokens": 2, "cache_creation_tokens": 3},
             True,
             "rules",
+            [],
             _CACHED_SYSTEM,
             id="cache-counts-reported-breakpoint-on-system",
         ),
@@ -68,6 +80,7 @@ _CACHED_SYSTEM = [
             {"cached_prompt_tokens": 0, "cache_creation_tokens": 0},
             False,
             "rules",
+            [],
             "rules",
             id="reported-zero-is-kept-plain-system",
         ),
@@ -78,8 +91,34 @@ _CACHED_SYSTEM = [
             {},
             True,
             None,
+            [],
             None,
             id="not-reported-is-left-out-no-system",
+        ),
+        pytest.param(
+            0,
+            0,
+            10,
+            {"cached_prompt_tokens": 0, "cache_creation_tokens": 0},
+            True,
+            "rules",
+            _HISTORY,
+            _CACHED_SYSTEM + [{"type": "text", "text": "client persona"}],
+            id="history-system-turn-moves-to-system-after-breakpoint",
+        ),
+        pytest.param(
+            0,
+            0,
+            10,
+            {"cached_prompt_tokens": 0, "cache_creation_tokens": 0},
+            False,
+            "rules",
+            _HISTORY,
+            [
+                {"type": "text", "text": "rules"},
+                {"type": "text", "text": "client persona"},
+            ],
+            id="history-system-turn-joins-plain-system",
         ),
     ],
 )
@@ -90,6 +129,7 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
     cache_counts,
     cache_system_prompt,
     system_prompt,
+    history,
     expected_system,
 ):
     tracker = TokenTracker()
@@ -118,6 +158,7 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
             model="claude-test",
             prompt="hello",
             system_prompt=system_prompt,
+            history_messages=history,
             api_key="test-key",
             token_tracker=tracker,
             cache_system_prompt=cache_system_prompt,
@@ -140,8 +181,12 @@ async def test_non_streaming_usage_is_tracked_without_reaching_sdk(
     sent = create.await_args.kwargs
     assert sent.get("system") == expected_system
     # The breakpoint goes on the system prompt only: the per-chunk user
-    # message is sent unmarked.
-    assert sent["messages"] == [{"role": "user", "content": "hello"}]
+    # message is sent unmarked. The Messages API rejects a system turn in
+    # ``messages``, so only the user and assistant history turns stay there.
+    assert sent["messages"] == [
+        *(turn for turn in history if turn["role"] != "system"),
+        {"role": "user", "content": "hello"},
+    ]
     assert "token_tracker" not in sent
     assert "cache_system_prompt" not in sent
 
@@ -190,7 +235,17 @@ async def test_usage_recorded_even_when_content_extraction_fails():
     }
 
 
-async def test_streaming_usage_is_tracked_after_full_consumption():
+@pytest.mark.parametrize(
+    ("stop_reason", "truncated"),
+    [
+        pytest.param("end_turn", False, id="end-turn"),
+        pytest.param("max_tokens", True, id="max-tokens"),
+        pytest.param("model_context_window_exceeded", True, id="context-window"),
+    ],
+)
+async def test_streaming_usage_is_tracked_after_full_consumption(
+    stop_reason, truncated
+):
     tracker = TokenTracker()
     stream = _Stream(
         [
@@ -206,7 +261,7 @@ async def test_streaming_usage_is_tracked_after_full_consumption():
             ),
             SimpleNamespace(delta=SimpleNamespace(text="answer")),
             SimpleNamespace(
-                delta=SimpleNamespace(),
+                delta=SimpleNamespace(stop_reason=stop_reason),
                 usage=_usage(input_tokens=None, output_tokens=5),
             ),
         ]
@@ -227,7 +282,8 @@ async def test_streaming_usage_is_tracked_after_full_consumption():
         )
         chunks = [chunk async for chunk in result]
 
-    assert chunks == ["answer"]
+    assert chunks == (["answer", ""] if truncated else ["answer"])
+    assert is_truncated_response(chunks[-1]) is truncated
     assert tracker.get_usage() == {
         "prompt_tokens": 13,
         "completion_tokens": 5,

@@ -117,34 +117,159 @@ def test_random_cells_round_trip() -> None:
     assert mismatches == []
 
 
-def test_cell_markup_does_not_capture_a_later_real_tag() -> None:
-    """Inner markup in a cell stays balanced, so the extraction cleaner still
-    reaches the real tags that follow the table.
+_MARKUP_ROWS = [
+    ['attribute-like text a="1" > in a body', "stays"],
+    ["E", "<equation>x</equation>"],
+    ["area", "25 m<sup>2</sup>"],
+    ["</table>", "closes a table"],
+]
 
-    Escaping every ``</`` in the body left a cell's ``<equation>`` opener
-    without its closer; the cleaner then paired it with the next real
-    ``</equation>`` and that equation kept its internal ``id``.
+
+@pytest.mark.parametrize(
+    ("chunk", "expected"),
+    [
+        # Markup inside a JSON cell, the closing ``</table>`` text included,
+        # leaves the body as written and the real tags after it cleaned.
+        pytest.param(
+            f'<table id="tb-doc-0001" format="json">'
+            f"{dumps_json_table_body(_MARKUP_ROWS)}</table>\n"
+            '<equation id="eq-doc-0001" format="latex">y</equation>\n'
+            'see <cite type="table" refid="tb-doc-0002">Table 2</cite>',
+            f'<table format="json">{dumps_json_table_body(_MARKUP_ROWS)}</table>\n'
+            '<equation format="latex">y</equation>\n'
+            "see Table 2",
+            id="markup-in-json-cells",
+        ),
+        # An unclosed opener must not pair with a later caption-less drawing,
+        # which would drop the prose between them.
+        pytest.param(
+            "Figures use a <drawing tag.\n\nRevenue grew 12%.\n\n"
+            '<drawing id="im-doc-0001" caption=" " path="a.png" />',
+            "Figures use a <drawing tag.\n\nRevenue grew 12%.\n\n",
+            id="unclosed-drawing-opener",
+        ),
+        # A literal opener must not swallow a later real equation, which would
+        # keep that equation's internal id.
+        pytest.param(
+            "Equations are written as <equation> tags.\n\n"
+            '<equation id="eq-doc-0001" format="latex">E=mc^2</equation>',
+            "Equations are written as <equation> tags.\n\n"
+            '<equation format="latex">E=mc^2</equation>',
+            id="literal-equation-opener",
+        ),
+        # The same for tables and cites.
+        pytest.param(
+            "Use <table tags.\n\nRevenue grew 12%.\n\n"
+            '<table id="tb-doc-0001" format="json">[[1]]</table>',
+            "Use <table tags.\n\nRevenue grew 12%.\n\n"
+            '<table format="json">[[1]]</table>',
+            id="unclosed-table-opener",
+        ),
+        pytest.param(
+            "HTML uses <table> tags.\n\n"
+            '<table id="tb-doc-0001" format="json">[[1]]</table>',
+            'HTML uses <table> tags.\n\n<table format="json">[[1]]</table>',
+            id="literal-table-opener",
+        ),
+        pytest.param(
+            'HTML uses <cite> tags.\n\nSee <cite type="table" refid="tb-1">'
+            "Table 1</cite>.",
+            "HTML uses <cite> tags.\n\nSee Table 1.",
+            id="literal-cite-opener",
+        ),
+        # A literal opener takes no later text for its attributes: neither
+        # prose up to a ``>`` or ``/>``, nor the cells that follow it. A real
+        # tag quoted inside a JSON cell is still cleaned, and keeps its format
+        # and caption.
+        pytest.param(
+            "Use <table tags when x > 3, a <drawing with a 16/9 ratio />, "
+            "a <cite closed by > and </cite>, or an empty <drawing />.\n\n"
+            '<table id="tb-doc-0001" format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<equation", "Revenue grew 12%", ">"],
+                    ['<equation id="eq-doc-0002" format="latex">z</equation>'],
+                    ['a <table class="q" caption="Revenue grew 12%"> opener'],
+                ]
+            )
+            + "</table>",
+            "Use <table tags when x > 3, a <drawing with a 16/9 ratio />, "
+            "a <cite closed by > and </cite>, or an empty <drawing />.\n\n"
+            '<table format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<equation", "Revenue grew 12%", ">"],
+                    ['<equation format="latex">z</equation>'],
+                    ['a <table caption="Revenue grew 12%"> opener'],
+                ]
+            )
+            + "</table>",
+            id="literal-opener-before-a-closing-bracket",
+        ),
+        # In a JSON body a plain quote delimits cells and is no attribute quote,
+        # and a cell's own tag may hold JSON escapes (the Windows path).
+        pytest.param(
+            '<table id="tb-doc-0001" format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<table id=", ">12%", "<equation id="],
+                    [">2025", '<drawing id="1" src="C:\\img\\a.png" />', "logo"],
+                ]
+            )
+            + "</table>",
+            '<table format="json">'
+            + dumps_json_table_body(
+                [
+                    ["<table id=", ">12%", "<equation id="],
+                    [">2025", "", "logo"],
+                ]
+            )
+            + "</table>",
+            id="json-cell-delimiters-and-escapes",
+        ),
+        # Attributes go one by one: a malformed one stays where it is and does
+        # not keep the internal ones around it.
+        pytest.param(
+            '<drawing id="im-doc-0001" format="png" name=Pic caption="Fig 1" src="a" />',
+            '<drawing name=Pic caption="Fig 1" />',
+            id="malformed-attribute-among-real-ones",
+        ),
+        # Opener-like text inside a real body must not keep the real tag's
+        # id either: a nested table whose own id looks writer-assigned, and
+        # LaTeX that spells the tag out.
+        pytest.param(
+            '<table id="tb-doc-0001" format="html"><tr><td>'
+            '<table id="tb-summary"><tr><td>x</td></tr></table>'
+            "</td></tr></table>",
+            '<table format="html"><tr><td>'
+            "<table><tr><td>x</td></tr></table></td></tr></table>",
+            id="nested-table-with-id",
+        ),
+        pytest.param(
+            r'<equation id="eq-doc-0001" format="latex">\text{<equation>}</equation>',
+            r'<equation format="latex">\text{<equation>}</equation>',
+            id="equation-text-in-latex",
+        ),
+        # A cite whose label spells the tag out is still unwrapped; one that
+        # never closes does not take the next cite's label for its own.
+        pytest.param(
+            '<cite type="table" refid="tb-1">The <cite> tag</cite>, '
+            '<cite type="table">open, <cite type="table" refid="tb-2">Table 2</cite>.',
+            'The <cite> tag, <cite type="table">open, Table 2.',
+            id="cite-text-in-label",
+        ),
+    ],
+)
+def test_cleaner_does_not_pair_markup_with_a_later_real_tag(
+    chunk: str, expected: str
+) -> None:
+    """Neither prose nor a tag body is escaped, so opener-like text can sit
+    anywhere. The extraction cleaner must strip every real tag's internal id
+    and drop no prose, whatever precedes the tag or sits inside it.
     """
     from lightrag.chunk_schema import strip_internal_multimodal_markup_for_extraction
 
-    rows = [
-        ["E", "<equation>x</equation>"],
-        ["area", "25 m<sup>2</sup>"],
-        ["</table>", "closes a table"],
-    ]
-    chunk = (
-        f'<table id="tb-doc-0001" format="json">{dumps_json_table_body(rows)}</table>\n'
-        '<equation id="eq-doc-0001" format="latex">y</equation>\n'
-        'see <cite type="table" refid="tb-doc-0002">Table 2</cite>'
-    )
-
-    table_line, equation_line, cite_line = (
-        strip_internal_multimodal_markup_for_extraction(chunk).split("\n")
-    )
-
-    assert equation_line == '<equation format="latex">y</equation>'
-    assert cite_line == "see Table 2"
-    assert parse_table_tag(table_line) == ('format="json"', rows)
+    assert strip_internal_multimodal_markup_for_extraction(chunk) == expected
 
 
 def test_detect_table_format_explicit_attr() -> None:
@@ -171,23 +296,152 @@ def test_detect_table_format_sniff_when_attrs_silent() -> None:
     assert detect_table_format("", "plain text rows") is None
 
 
-def test_split_html_rows_extracts_tr_elements() -> None:
-    body = (
-        "<thead><tr><th>h</th></tr></thead>"
-        "<tbody><tr><td>a</td></tr><tr><td>b</td></tr></tbody>"
-    )
-    rows = split_html_rows(body)
-    assert rows is not None
-    assert len(rows) == 3
-    # Each row carries its parent wrapper so the chunk serialiser can
-    # rebuild <thead>/<tbody> instead of dropping them silently.
-    assert [w for w, _ in rows] == ["thead", "tbody", "tbody"]
-    assert all(tr.startswith("<tr") and tr.endswith("</tr>") for _, tr in rows)
-
-
 def test_split_html_rows_no_tr_returns_none() -> None:
     assert split_html_rows("just text, no rows") is None
     assert split_html_rows("") is None
+
+
+_CLOSED = "<tr><td>A</td></tr>"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            # Each row carries its parent wrapper so the chunk serialiser can
+            # rebuild <thead>/<tbody> instead of dropping them silently.
+            f"<thead><tr><th>h</th></tr></thead><tbody>{_CLOSED}<tr><td>b</td></tr></tbody>",
+            [
+                ("thead", "<tr><th>h</th></tr>"),
+                ("tbody", _CLOSED),
+                ("tbody", "<tr><td>b</td></tr>"),
+            ],
+            id="every-row-closed",
+        ),
+        pytest.param(
+            f"<tbody>{_CLOSED}<tr><td>T</td></tbody>",
+            [("tbody", _CLOSED), ("tbody", "<tr><td>T</td>")],
+            id="before-group-end",
+        ),
+        pytest.param(
+            # Trailing whitespace belongs to neither the row nor the group.
+            f"<TBODY>{_CLOSED}<TR><td>T</td> \n</TBODY >\n",
+            [("tbody", _CLOSED), ("tbody", "<TR><td>T</td>")],
+            id="whitespace-and-case",
+        ),
+        pytest.param(
+            # Each row keeps the group it sits in; the tags between two rows
+            # belong to neither.
+            f"<tbody>{_CLOSED}<tr><td>B</td></tbody>\n<tfoot><tr><td>F</td></tfoot>",
+            [
+                ("tbody", _CLOSED),
+                ("tbody", "<tr><td>B</td>"),
+                ("tfoot", "<tr><td>F</td>"),
+            ],
+            id="one-per-group",
+        ),
+        pytest.param(
+            # A row start ends the row before it, as it does in HTML.
+            "<tbody><tr><td>A<tr><td>B<tr><td>C</tbody>",
+            [("tbody", "<tr><td>A"), ("tbody", "<tr><td>B"), ("tbody", "<tr><td>C")],
+            id="no-end-tag-at-all",
+        ),
+        pytest.param(
+            # The body ends inside a cell; its trailing whitespace is not kept.
+            f"{_CLOSED}<tr><td>B</td><td>half ce\n",
+            [("", _CLOSED), ("", "<tr><td>B</td><td>half ce")],
+            id="markup-cut-short",
+        ),
+        pytest.param(
+            # Only a trailing run of tags is cut: a tag followed by text may
+            # be an attribute value, and the text after it must not be lost.
+            f"<tbody>{_CLOSED}<tr><td title='</tbody>'>T</td></tbody>"
+            "<tfoot><tr><td title='</tfoot>'>U</td>",
+            [
+                ("tbody", _CLOSED),
+                ("tbody", "<tr><td title='</tbody>'>T</td>"),
+                ("tfoot", "<tr><td title='</tfoot>'>U</td>"),
+            ],
+            id="group-tag-inside-the-row",
+        ),
+        pytest.param(
+            # A row start tag ends at the first ``>``, as in a closed row. A
+            # comment starts no row and is never cut: what looks like one may
+            # be an attribute value with cell text after it.
+            "<tbody><tr title='1 < 2'><td>A<!-- <tr><td>old -->"
+            "<tr><td title='<!--'>B</td></tbody><!-- c -->",
+            [
+                ("tbody", "<tr title='1 < 2'><td>A<!-- <tr><td>old -->"),
+                ("tbody", "<tr><td title='<!--'>B</td></tbody><!-- c -->"),
+            ],
+            id="angle-bracket-in-tag-and-comment",
+        ),
+        pytest.param(
+            # Group tags that a comment keeps inside the row still switch
+            # the group for the rows after it.
+            "<thead><tr><th>H</thead><tbody><!-- rows --><tr><td>A<tr><td>B</tbody>",
+            [
+                ("thead", "<tr><th>H</thead><tbody><!-- rows -->"),
+                ("tbody", "<tr><td>A"),
+                ("tbody", "<tr><td>B"),
+            ],
+            id="comment-between-groups",
+        ),
+        pytest.param(
+            # Row markup in a comment before the last ``</tr>`` declines the
+            # body: read as live, the commented-out row would come back.
+            f"<tbody>{_CLOSED}<!-- <tr><td>old</td></tr> -->"
+            "<tr><td>B</td></tr></tbody>",
+            None,
+            id="commented-out-row-falls-back",
+        ),
+        pytest.param(
+            # ... the row after commented group tags would change group.
+            f"<tbody>{_CLOSED}<!-- </tbody><tfoot> --><tr><td>B</td></tr></tbody>",
+            None,
+            id="commented-group-tags-fall-back",
+        ),
+        pytest.param(
+            # ... the row would end at the commented ``</tr>``.
+            "<tr><td>A<!-- </tr> --> more</td></tr><tr><td>B</td></tr>",
+            None,
+            id="commented-end-tag-falls-back",
+        ),
+        pytest.param(
+            # A comment with no ``-->`` runs to the end of the body.
+            f"{_CLOSED}<!-- <tr><td>B</td></tr>",
+            None,
+            id="unterminated-comment-falls-back",
+        ),
+        pytest.param(
+            # ``<!-->`` is a whole, empty comment, so row B is not inside one.
+            f"<tbody>{_CLOSED}<!--><tr><td>B</td></tr><!-- c --></tbody>",
+            [("tbody", _CLOSED), ("tbody", "<tr><td>B</td></tr>")],
+            id="empty-comment-holds-no-rows",
+        ),
+        pytest.param(
+            # Not recovered: an end tag omitted before a later ``</tr>``.
+            f"<thead><tr><th>H</thead><tbody>{_CLOSED}</tbody>",
+            [("thead", f"<tr><th>H</thead><tbody>{_CLOSED}")],
+            id="omitted-before-a-later-end-tag",
+        ),
+        pytest.param(
+            # A nested table would make the non-greedy row match stop at the
+            # inner ``</tr>``, dropping the text after it. Return None so the
+            # caller falls back to the whole table. Upper case: the tag check
+            # must ignore case (the lower-case path is pinned by the chunker's
+            # ``nested-table`` case).
+            "<tr><td>before<TABLE><tr><td>inner</td></tr></TABLE>after</td>"
+            "<td>tail</td></tr>",
+            None,
+            id="nested-table-uppercase-falls-back",
+        ),
+    ],
+)
+def test_split_html_rows_returns_each_row_with_its_wrapper(
+    body: str, expected: list[tuple[str, str]]
+) -> None:
+    assert split_html_rows(body) == expected
 
 
 def test_extract_table_id_variants() -> None:
